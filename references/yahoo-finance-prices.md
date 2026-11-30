@@ -17,7 +17,9 @@ The price workflow makes two requests to Yahoo Finance:
 
 1. Ticker resolution: `https://query1.finance.yahoo.com/v1/finance/search`,
    with the requested company or ticker as `q`. The script selects the first
-   returned result with `quoteType` equal to `EQUITY` and a `symbol`.
+   returned result with `quoteType` equal to `EQUITY` and a `symbol`, preferring
+   an exact ticker match if present. Company names, including uppercase names,
+   are searched rather than assumed to be ticker symbols.
 2. Daily history:
    `https://query1.finance.yahoo.com/v8/finance/chart/{symbol}`, with
    `period1`, `period2`, and `interval=1d`. The period values are Unix
@@ -41,8 +43,9 @@ the provider timestamp. It does not read or store an intraday quote or an
 after-hours field.
 
 Ticker search results are not disambiguated by exchange: if multiple equity
-matches are possible, the first result is used. Confirm the ticker when the
-company name could refer to more than one listed company.
+matches are possible and none exactly matches the requested ticker, the first
+result is used. Confirm the ticker when the company name could refer to more
+than one listed company.
 
 ## Exchange coverage and limitations
 

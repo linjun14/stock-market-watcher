@@ -5,6 +5,7 @@ import argparse
 import calendar
 from contextlib import closing
 from datetime import date, datetime, time, timedelta, timezone
+import errno
 import json
 import re
 import sqlite3
@@ -17,13 +18,13 @@ from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
-# Keep runtime files beside the repository, regardless of the caller's cwd.
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# Runtime paths are relative to the caller's working directory, not the skill.
 STATE_DIR_NAME = ".state"
 REPORTS_DIR_NAME = "reports"
 DATABASE_NAME = "stock_market_watcher.db"
 TOP_PRICE_CHANGE_COUNT = 3
 NEWS_DATE_WINDOW_DAYS = 3
+
 
 YAHOO_QUERY_HOSTS = (
     "https://query1.finance.yahoo.com",
@@ -85,7 +86,7 @@ CREATE TABLE IF NOT EXISTS watched_symbols (
 def initialize_project(project_root: Path | None = None) -> Path:
     """Create runtime folders and initialize the SQLite database."""
     # Allow tests or callers to target a temporary project directory.
-    root = (project_root or PROJECT_ROOT).resolve()
+    root = (project_root if project_root is not None else Path.cwd()).resolve()
     state_dir = root / STATE_DIR_NAME
     reports_dir = root / REPORTS_DIR_NAME
 
@@ -95,17 +96,6 @@ def initialize_project(project_root: Path | None = None) -> Path:
 
     # Create missing tables without replacing any existing database contents.
     database_path = state_dir / DATABASE_NAME
-
-    try:
-        with closing(sqlite3.connect(database_path)) as connection:
-            connection.execute("CREATE TABLE IF NOT EXISTS _writability_probe (id INTEGER)")
-            connection.commit()
-            connection.execute("DROP TABLE IF EXISTS _writability_probe")
-            connection.commit()
-    except sqlite3.Error:
-        fallback_dir = Path.home() / ".stock-market-watcher" / "runtime"
-        fallback_dir.mkdir(parents=True, exist_ok=True)
-        database_path = fallback_dir / DATABASE_NAME
 
     with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = OFF")
@@ -347,22 +337,31 @@ def subtract_months(value: date, months: int) -> date:
     return date(year, month, day)
 
 
-# Convert a month count and end date into a bounded date range.
-def get_date_range(months: int, fromdate: date) -> tuple[date, date]:
-    """Return the start and end dates for the requested month window."""
-    today = datetime.now(timezone.utc).date()
-    if fromdate > today:
+def get_date_range(months: int, end_date: date) -> tuple[date, date]:
+    """Return the requested calendar-month interval ending on end_date."""
+    if end_date > datetime.now(timezone.utc).date():
         raise ValueError("The end date cannot be in the future.")
-    return subtract_months(fromdate, months), fromdate
-
-
-YAHOO_QUERY_HOSTS = (
-    "https://query1.finance.yahoo.com",
-    "https://query2.finance.yahoo.com",
-)
+    return subtract_months(end_date, months), end_date
 
 
 # Fetch and decode public JSON data from a supplied URL.
+class NetworkAccessDenied(RuntimeError):
+    """The operating system or execution environment denied socket access."""
+
+
+class MarketDataRateLimited(RuntimeError):
+    """The service requested that clients stop sending requests for now."""
+
+
+def is_network_permission_error(error: object) -> bool:
+    """Recognize permission-denied socket errors on Windows and POSIX."""
+    return isinstance(error, PermissionError) or (
+        isinstance(error, OSError)
+        and (error.errno in {errno.EACCES, errno.EPERM, 10013}
+             or getattr(error, "winerror", None) == 10013)
+    )
+
+
 def fetch_json(url: str) -> dict:
     """Fetch a JSON response from a public market-data endpoint."""
     parsed = urlparse(url)
@@ -385,11 +384,34 @@ def fetch_json(url: str) -> dict:
                     return json.load(response)
             except HTTPError as error:
                 last_error = RuntimeError(f"Market data request failed (HTTP {error.code}).")
-                if error.code not in {429, 500, 502, 503, 504}:
+                if error.code == 429:
+                    raise MarketDataRateLimited(
+                        "Market data service rate limit reached (HTTP 429); "
+                        "wait before retrying."
+                    ) from error
+                if error.code not in {500, 502, 503, 504}:
                     break
             except URLError as error:
+                if is_network_permission_error(error.reason):
+                    raise NetworkAccessDenied(
+                        "Outbound network access was denied by the operating system "
+                        "or execution environment (socket permission error). Check "
+                        "the chat's network permissions, sandbox, firewall, or proxy "
+                        f"configuration; then retry. Details: {error.reason}"
+                    ) from error
                 last_error = RuntimeError(
                     f"Could not reach the market data service: {error.reason}"
+                )
+            except OSError as error:
+                if is_network_permission_error(error):
+                    raise NetworkAccessDenied(
+                        "Outbound network access was denied by the operating system "
+                        "or execution environment (socket permission error). Check "
+                        "the chat's network permissions, sandbox, firewall, or proxy "
+                        f"configuration; then retry. Details: {error}"
+                    ) from error
+                last_error = RuntimeError(
+                    f"Could not reach the market data service: {error}"
                 )
             except json.JSONDecodeError as error:
                 raise RuntimeError("The market data service returned invalid JSON.") from error
@@ -645,20 +667,42 @@ def fetch_related_news(
     candidates = []
     seen_urls = set()
     errors = []
-    yahoo_queries = (f"{ticker} {move_date.isoformat()}", ticker)
-    for query in yahoo_queries:
+    successful_queries = 0
+    yahoo_queries = [f"{ticker} {move_date.isoformat()}", ticker]
+    if company and company.strip().casefold() != ticker.casefold():
+        yahoo_queries.extend([f"{company} {move_date.isoformat()}", company])
+    # Date terms are best-effort keywords, not a server-side date filter.
+    for offset in range(1, NEWS_DATE_WINDOW_DAYS + 1):
+        for day_number in (move_date.toordinal() - offset, move_date.toordinal() + offset):
+            if not date.min.toordinal() <= day_number <= date.max.toordinal():
+                continue
+            search_day = date.fromordinal(day_number).isoformat()
+            yahoo_queries.append(f"{ticker} {search_day}")
+            if company and company.strip().casefold() != ticker.casefold():
+                yahoo_queries.append(f"{company} {search_day}")
+    for query_index, query in enumerate(yahoo_queries):
+        # Search by company too when ticker results have no article near the move.
+        if query_index >= 2 and any(
+            abs((datetime.fromisoformat(article["published_at"]).date() - move_date).days)
+            <= NEWS_DATE_WINDOW_DAYS
+            for article in candidates
+        ):
+            break
         url = search_url + urlencode(
             {"q": query, "quotesCount": 0, "newsCount": 25}
         )
         try:
             response = fetch_json(url)
+        except (NetworkAccessDenied, MarketDataRateLimited):
+            raise
         except RuntimeError as error:
             errors.append(f"Yahoo Finance: {error}")
             continue
-        news_items = response.get("news") or []
+        news_items = response.get("news", [])
         if not isinstance(news_items, list):
             errors.append("Yahoo Finance returned an invalid news response.")
             continue
+        successful_queries += 1
         for item in news_items:
             if not isinstance(item, dict):
                 continue
@@ -674,40 +718,6 @@ def fetch_related_news(
                 continue
             seen_urls.add(article["url"])
             candidates.append(article)
-
-    if not candidates and company:
-        try:
-            response = fetch_json(
-                search_url
-                + urlencode({"q": company, "quotesCount": 0, "newsCount": 25})
-            )
-        except RuntimeError as error:
-            errors.append(f"Yahoo Finance company-name search: {error}")
-        else:
-            news_items = response.get("news") or []
-            if not isinstance(news_items, list):
-                errors.append("Yahoo Finance returned an invalid company-name news response.")
-            else:
-                for item in news_items:
-                    if not isinstance(item, dict):
-                        continue
-                    article = normalize_news_item(item)
-                    if (
-                        article is None
-                        or (
-                            article["related_tickers"]
-                            and ticker.upper() not in article["related_tickers"]
-                        )
-                        or article["url"] in seen_urls
-                    ):
-                        continue
-                    seen_urls.add(article["url"])
-                    candidates.append(article)
-
-    if not candidates and errors:
-        raise RuntimeError(
-            "News searches failed: " + "; ".join(dict.fromkeys(errors))
-        )
 
     candidates.sort(
         key=lambda article: (
@@ -735,15 +745,17 @@ def fetch_related_news(
         for article in candidates
         if days_from_move(article) <= NEWS_DATE_WINDOW_DAYS
     ]
+    if not candidates and errors:
+        raise RuntimeError(
+            ("Some news searches failed; no news candidates were returned: "
+             if successful_queries else "News searches failed: ")
+            + "; ".join(dict.fromkeys(errors))
+        )
     if in_window:
         return in_window
-    return sorted(
-        candidates,
-        key=lambda article: (
-            days_from_move(article),
-            ticker.upper() not in article["related_tickers"],
-        ),
-    )[:1]
+    return sorted(candidates, key=lambda article: (
+        days_from_move(article), ticker.upper() not in article["related_tickers"]
+    ))[:3]
 
 
 # Store one observed close in the SQLite database and return its snapshot ID.
@@ -958,7 +970,8 @@ def format_move_news(quote, moves, news_by_move, news_errors):
         else:
             articles = news_by_move.get(move_date.isoformat(), [])
             if not articles:
-                lines.append("  No related news article was returned by Yahoo Finance.")
+                lines.append("  No related news article was returned by Yahoo Finance; "
+                             "historical search coverage may be incomplete.")
             for article in articles:
                 published_date = datetime.fromisoformat(article["published_at"]).date()
                 lines.append(
@@ -967,6 +980,8 @@ def format_move_news(quote, moves, news_by_move, news_errors):
                 )
                 if article.get("summary"):
                     lines.append(f"  Summary: {article['summary']}")
+                else:
+                    lines.append("  Summary: Not provided by Yahoo Finance; article details need verification.")
                 offset = (published_date - move_date).days
                 timing = (
                     "on the move date" if offset == 0
@@ -978,7 +993,8 @@ def format_move_news(quote, moves, news_by_move, news_errors):
                     else f"Yahoo Finance returned it for a {quote['ticker']} news search"
                 )
                 if abs(offset) > NEWS_DATE_WINDOW_DAYS:
-                    association = f"closest available result; {association}"
+                    association = (f"outside the preferred three-day window; "
+                                   f"relevance to this move is unverified; {association}")
                 lines.append(
                     f"  Why related: {association}; it was published {timing}. "
                     "This is potential context, not proof of causation."
@@ -1042,11 +1058,16 @@ def write_report(quote, report_dir, requested_start, requested_end,
         ])
         if move_date in news_errors:
             lines.append(f"- Related news lookup failed: {news_errors[move_date]}")
+        elif not news_by_move.get(move_date):
+            lines.append("- No related news article was returned by Yahoo Finance; "
+                         "historical search coverage may be incomplete.")
         for article in news_by_move.get(move_date, []):
             published_date = datetime.fromisoformat(article["published_at"]).strftime("%Y-%m-%d")
             lines.append(f"- [{article['title']}]({article['url']}) - {article['publisher']}, {published_date}")
             if article.get("summary"):
                 lines.append(f"  - {article['summary']}")
+            else:
+                lines.append("  - Summary: Not provided by Yahoo Finance; article details need verification.")
             move_day = date.fromisoformat(move_date)
             article_day = datetime.fromisoformat(article["published_at"]).date()
             day_offset = (article_day - move_day).days
@@ -1060,7 +1081,8 @@ def write_report(quote, report_dir, requested_start, requested_end,
                 else f"Yahoo Finance returned this article for a {quote['ticker']} news search"
             )
             if abs(day_offset) > NEWS_DATE_WINDOW_DAYS:
-                association = f"closest available result; {association}"
+                association = (f"outside the preferred three-day window; "
+                               f"relevance to this move is unverified; {association}")
             lines.append(
                 f"  - Why it may be related: {association}; it was published {timing}. "
                 "The timing/topic offer potential context, not proof that the article caused the price move."
@@ -1076,6 +1098,7 @@ def write_report(quote, report_dir, requested_start, requested_end,
 
     report_dir.mkdir(parents=True, exist_ok=True)
     report_path = report_dir / f"{quote['ticker']}_{datetime.now(timezone.utc).strftime('%Y%m%d')}.md"
+
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return report_path
 
@@ -1102,12 +1125,16 @@ def resolve_equity(brand: str) -> dict:
     equity_matches = [
         quote
         for quote in quotes
-        if quote.get("quoteType") == "EQUITY" and quote.get("symbol")
+        if isinstance(quote, dict) and quote.get("quoteType") == "EQUITY" and quote.get("symbol")
     ]
     if not equity_matches:
         raise ValueError(f"No publicly traded stock was found for {brand!r}.")
 
-    match = equity_matches[0]
+    match = next(
+        (quote for quote in equity_matches
+         if str(quote["symbol"]).upper() == brand.strip().upper()),
+        equity_matches[0],
+    )
     ticker = str(match["symbol"]).strip().upper()
     company = (
         match.get("longname")
@@ -1249,6 +1276,13 @@ def summarize_brand(brand: str, start_date: date, end_date: date,
         move_date_text = move_date.isoformat()
         try:
             articles = fetch_related_news(quote["ticker"], move_date, quote["company"])
+        except (NetworkAccessDenied, MarketDataRateLimited) as error:
+            for remaining in moves:
+                remaining_date = observation_session_date(remaining["current"])
+                if remaining_date not in news_by_move:
+                    news_errors[remaining_date] = str(error)
+            print(f"Warning: related news lookup failed: {error}", file=sys.stderr)
+            break
         except RuntimeError as error:
             news_errors[move_date_text] = str(error)
             print(
@@ -1263,7 +1297,7 @@ def summarize_brand(brand: str, start_date: date, end_date: date,
             store_news_item(article, snapshot_id, database_path)
     report_path = write_report(
         quote,
-        PROJECT_ROOT / REPORTS_DIR_NAME,
+        Path.cwd() / REPORTS_DIR_NAME,
         start_date,
         end_date,
         moves,
@@ -1273,7 +1307,7 @@ def summarize_brand(brand: str, start_date: date, end_date: date,
     print(format_quote(quote))
     for line in format_move_news(quote, moves, news_by_move, news_errors):
         print(line)
-    print(f"Report: {report_path.relative_to(PROJECT_ROOT)}")
+    print(f"Report: {format_runtime_path(report_path)}")
 
 
 FIXTURE_DATA = None
@@ -1355,6 +1389,15 @@ def fixture_quote(entry: dict, brand: str) -> dict:
     }
 
 
+# Format a runtime output path relative to the working directory when possible.
+def format_runtime_path(path: Path) -> str:
+    """Return a concise working-directory-relative path when possible."""
+    try:
+        return str(path.relative_to(Path.cwd()))
+    except ValueError:
+        return str(path)
+
+
 # Parse arguments and dispatch the selected CLI command.
 def main() -> int:
     """Parse the requested command and execute its action."""
@@ -1368,10 +1411,14 @@ def main() -> int:
         return 1
 
     if args.command == "init":
-        # Initialize the project and report the paths created or reused.
-        database_path = initialize_project()
-        print(f"Initialized .state/ at {PROJECT_ROOT / STATE_DIR_NAME}")
-        print(f"Initialized reports/ at {PROJECT_ROOT / REPORTS_DIR_NAME}")
+        # Initialize the working directory and report the paths created or reused.
+        try:
+            database_path = initialize_project()
+        except (OSError, sqlite3.Error) as error:
+            print(f"Error: {error}", file=sys.stderr)
+            return 1
+        print(f"Initialized .state/ at {Path.cwd() / STATE_DIR_NAME}")
+        print(f"Initialized reports/ at {Path.cwd() / REPORTS_DIR_NAME}")
         print(f"Initialized SQLite database at {database_path}")
         return 0
 
@@ -1395,13 +1442,13 @@ def main() -> int:
                 failed_ticker = resolved["ticker"] if resolved else None
                 try:
                     error_report = write_error_report(
-                        PROJECT_ROOT / REPORTS_DIR_NAME,
+                        Path.cwd() / REPORTS_DIR_NAME,
                         brand,
                         str(error),
                         failed_ticker,
                     )
                     report_note = (
-                        f" Error report: {error_report.relative_to(PROJECT_ROOT)}"
+                        f" Error report: {format_runtime_path(error_report)}"
                     )
                 except (OSError, ValueError) as report_error:
                     report_note = f" Could not write error report: {report_error}"
@@ -1448,14 +1495,14 @@ def main() -> int:
                 ticker = resolved["ticker"] if resolved else None
                 try:
                     error_report = write_error_report(
-                        PROJECT_ROOT / REPORTS_DIR_NAME,
+                        Path.cwd() / REPORTS_DIR_NAME,
                         brand,
                         str(error),
                         ticker,
                         baseline_unchanged=True,
                     )
                     report_note = (
-                        f" Error report: {error_report.relative_to(PROJECT_ROOT)}"
+                        f" Error report: {format_runtime_path(error_report)}"
                     )
                 except (OSError, ValueError) as report_error:
                     report_note = f" Could not write error report: {report_error}"

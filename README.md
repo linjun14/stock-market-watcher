@@ -36,9 +36,14 @@ It is especially useful for people who want to:
 
 - Python 3.10 or newer.
 - Internet access to retrieve daily closing-price history from Yahoo Finance.
-- Write access to the project directory for the SQLite database.
+- Outbound HTTPS permission for the process running the command, including any chat sandbox, firewall, or proxy policy.
+- Write access to the current working directory for the SQLite database and reports.
 
 The current command-line script uses only the Python standard library; no package installation is required.
+
+If a command reports WinError 10013 or another socket permission error, the operating system or execution environment denied network access. Check the relevant chat's network and sandbox permissions and firewall or proxy configuration, then retry after access is authorized. A different chat can have different effective permissions even when the prompt is the same. The script cannot override those restrictions, and Yahoo Finance availability and listing coverage are not guaranteed for every company.
+
+For live skill runs, Codex is instructed to request outbound HTTPS permission before executing the command, when required by its environment. Permission requests are subject to user approval and policy; the skill cannot grant access itself. Offline fixture runs and initialization do not need network access.
 
 ### Setup
 
@@ -48,7 +53,7 @@ From the repository root, initialize the local SQLite database:
 python3 scripts/stock_watcher.py init
 ```
 
-The database is created at `.state/stock_market_watcher.db`; runtime data is excluded from git.
+The database is created at `.state/stock_market_watcher.db` and reports are written under `reports/`, both relative to the current working directory. When using an installed skill from another directory, invoke its script by absolute path without changing directories. Use the same working directory on later runs to reuse the watchlist and history; existing state beside the skill is not moved automatically. Runtime data must not be committed, including when the working directory is another repository. If the working directory is not writable, the command reports an error instead of silently using another location.
 
 ### Fetch and store a price snapshot
 
@@ -60,7 +65,7 @@ python3 scripts/stock_watcher.py price --brand "Microsoft"
 
 Each successful normal-mode `price` command stores completed Yahoo Finance regular-session daily closes in `snapshots`, including the exchange session date and capture time. This is historical close data only, not a live or after-hours quote.
 
-It prints net and percentage changes plus significant moves, searches Yahoo Finance for related move news, and writes a dated Markdown report under `reports/` with daily closes and available news details. Offline runs use `--fixture` instead; see [price-source details](references/yahoo-finance-prices.md) and [news-source details](references/yahoo-finance-news.md).
+It prints net and percentage changes plus significant moves, searches Yahoo Finance for related move news, and writes an initial dated Markdown report under `reports/` with daily closes and available news details. During the skill workflow, the agent adds two fact-grounded paragraphs for each relevant news item: what happened, followed by what it could mean for investors, including relevant risks and uncertainties. Direct CLI runs include source snippets but do not generate those paragraphs. Offline runs use `--fixture` instead; see [price-source details](references/yahoo-finance-prices.md) and [news-source details](references/yahoo-finance-news.md).
 
 ### Price data source, retrieval, and coverage
 
@@ -91,7 +96,7 @@ The general workflow is as follows:
 5. Calculate trend metrics such as net price change, percentage change, and daily volatility.
 6. Store the brand, ticker, source information, and point-in-time price observations in the local SQLite database. Append new observations to the existing history rather than replacing earlier snapshots.
 7. When previous snapshots are available or the request asks for a review, compare the latest prices and calculated changes with prior observations and rank the largest daily movements.
-8. For the top 2-3 close-to-close moves by absolute percentage change, search Yahoo Finance news around each date and associate matching articles with that day's snapshot. Yahoo Finance is the only news-discovery source.
+8. For each of the top 2-3 close-to-close moves by absolute percentage change, search Yahoo Finance news, prioritizing articles within three days but considering more distant articles when they have a substantiated connection. The CLI searches date terms but cannot guarantee historical archive coverage; the agent can use web search to discover Yahoo Finance articles. Summarize verified details and disclose unavailable news or inaccessible article text rather than inventing a match.
 9. Write a Markdown report with the sources, price trends, top daily moves, related news (or an explicit unavailable/no-match note), and comparison findings.
 
 ## What the package actually does
