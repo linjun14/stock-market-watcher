@@ -9,6 +9,7 @@ import json
 import re
 import sqlite3
 import sys
+import time as retry_time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
@@ -23,6 +24,11 @@ REPORTS_DIR_NAME = "reports"
 DATABASE_NAME = "stock_market_watcher.db"
 TOP_PRICE_CHANGE_COUNT = 3
 NEWS_DATE_WINDOW_DAYS = 3
+
+YAHOO_QUERY_HOSTS = (
+    "https://query1.finance.yahoo.com",
+    "https://query2.finance.yahoo.com",
+)
 
 
 # Create the tables used for companies, price snapshots, news, and watched symbols.
@@ -75,6 +81,7 @@ CREATE TABLE IF NOT EXISTS watched_symbols (
 """
 
 
+# Initialize runtime directories and create or migrate the SQLite database.
 def initialize_project(project_root: Path | None = None) -> Path:
     """Create runtime folders and initialize the SQLite database."""
     # Allow tests or callers to target a temporary project directory.
@@ -88,6 +95,18 @@ def initialize_project(project_root: Path | None = None) -> Path:
 
     # Create missing tables without replacing any existing database contents.
     database_path = state_dir / DATABASE_NAME
+
+    try:
+        with closing(sqlite3.connect(database_path)) as connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS _writability_probe (id INTEGER)")
+            connection.commit()
+            connection.execute("DROP TABLE IF EXISTS _writability_probe")
+            connection.commit()
+    except sqlite3.Error:
+        fallback_dir = Path.home() / ".stock-market-watcher" / "runtime"
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        database_path = fallback_dir / DATABASE_NAME
+
     with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = OFF")
         connection.executescript(SCHEMA)
@@ -192,6 +211,7 @@ def initialize_project(project_root: Path | None = None) -> Path:
     return database_path
 
 
+# Add shared date-range options to a stock-summary CLI parser.
 def add_price_arguments(parser: argparse.ArgumentParser,
                         multiple_brands: bool = False) -> None:
     """Add the shared brand and date-range options for price summaries."""
@@ -221,6 +241,7 @@ def add_price_arguments(parser: argparse.ArgumentParser,
     )
 
 
+# Define all CLI commands and their accepted arguments.
 def build_parser() -> argparse.ArgumentParser:
     """Define the command-line arguments accepted by this script."""
     parser = argparse.ArgumentParser(
@@ -281,6 +302,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# Parse and validate a percentage threshold.
 def percentage(value: str) -> float:
     """Parse a finite, non-negative percentage threshold."""
     try:
@@ -294,6 +316,7 @@ def percentage(value: str) -> float:
     return number
 
 
+# Parse and validate a positive whole-number argument.
 def positive_integer(value: str) -> int:
     """Parse a positive integer argument."""
     try:
@@ -305,6 +328,7 @@ def positive_integer(value: str) -> int:
     return number
 
 
+# Parse an ISO calendar date supplied on the command line.
 def parse_date(value: str) -> date:
     """Parse an ISO calendar date supplied on the command line."""
     try:
@@ -313,6 +337,7 @@ def parse_date(value: str) -> date:
         raise argparse.ArgumentTypeError("use YYYY-MM-DD format") from error
 
 
+# Subtract calendar months while clamping to the valid final day of a month.
 def subtract_months(value: date, months: int) -> date:
     """Subtract calendar months, clamping to the last valid day of the month."""
     month_index = value.year * 12 + value.month - 1 - months
@@ -322,6 +347,7 @@ def subtract_months(value: date, months: int) -> date:
     return date(year, month, day)
 
 
+# Convert a month count and end date into a bounded date range.
 def get_date_range(months: int, fromdate: date) -> tuple[date, date]:
     """Return the start and end dates for the requested month window."""
     today = datetime.now(timezone.utc).date()
@@ -330,25 +356,49 @@ def get_date_range(months: int, fromdate: date) -> tuple[date, date]:
     return subtract_months(fromdate, months), fromdate
 
 
+YAHOO_QUERY_HOSTS = (
+    "https://query1.finance.yahoo.com",
+    "https://query2.finance.yahoo.com",
+)
+
+
+# Fetch and decode public JSON data from a supplied URL.
 def fetch_json(url: str) -> dict:
     """Fetch a JSON response from a public market-data endpoint."""
-    request = Request(
-        url,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; StockMarketWatcher/1.0)"},
-    )
-    try:
-        with urlopen(request, timeout=15) as response:
-            return json.load(response)
-    except HTTPError as error:
-        raise RuntimeError(f"Market data request failed (HTTP {error.code}).") from error
-    except URLError as error:
-        raise RuntimeError(
-            f"Could not reach the market data service: {error.reason}"
-        ) from error
-    except json.JSONDecodeError as error:
-        raise RuntimeError("The market data service returned invalid JSON.") from error
+    parsed = urlparse(url)
+    candidates = [url]
+    if parsed.netloc in {"query1.finance.yahoo.com", "query2.finance.yahoo.com"}:
+        suffix = parsed.path
+        if parsed.query:
+            suffix += "?" + parsed.query
+        candidates = [host + suffix for host in YAHOO_QUERY_HOSTS]
+
+    last_error = None
+    for candidate in candidates:
+        request = Request(
+            candidate,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; StockMarketWatcher/1.0)"},
+        )
+        for attempt in range(3):
+            try:
+                with urlopen(request, timeout=15) as response:
+                    return json.load(response)
+            except HTTPError as error:
+                last_error = RuntimeError(f"Market data request failed (HTTP {error.code}).")
+                if error.code not in {429, 500, 502, 503, 504}:
+                    break
+            except URLError as error:
+                last_error = RuntimeError(
+                    f"Could not reach the market data service: {error.reason}"
+                )
+            except json.JSONDecodeError as error:
+                raise RuntimeError("The market data service returned invalid JSON.") from error
+            if attempt < 2:
+                retry_time.sleep(1 + attempt)
+    raise last_error or RuntimeError("The market data service request failed.")
 
 
+# Fetch historical daily closes from an offline fixture or Yahoo Finance.
 def fetch_stock_history(brand: str, start_date: date, end_date: date,
                         resolved: dict | None = None) -> dict:
     """Fetch daily closes from a fixture or Yahoo Finance."""
@@ -442,6 +492,7 @@ def fetch_stock_history(brand: str, start_date: date, end_date: date,
     }
 
 
+# Extract stock-split event dates from a Yahoo chart response.
 def extract_split_dates(chart_result: dict) -> list[str]:
     """Return split event dates from a Yahoo chart result."""
     events = chart_result.get("events") or {}
@@ -454,6 +505,7 @@ def extract_split_dates(chart_result: dict) -> list[str]:
     return sorted(set(dates))
 
 
+# Determine whether a price comparison spans an identified stock split.
 def comparison_is_valid(quote: dict, first: dict, last: dict) -> bool:
     """Reject comparisons across split events for unadjusted closes."""
     if quote.get("price_basis") == "split-adjusted":
@@ -466,6 +518,7 @@ def comparison_is_valid(quote: dict, first: dict, last: dict) -> bool:
     )
 
 
+# Rank the largest close-to-close moves in a quote's observations.
 def significant_moves(quote: dict) -> list[dict]:
     """Return the largest daily close-to-close moves, up to a fixed limit."""
     observations = sorted(quote["observations"], key=observation_session_date)
@@ -493,6 +546,7 @@ def significant_moves(quote: dict) -> list[dict]:
     return moves[:TOP_PRICE_CHANGE_COUNT]
 
 
+# Return the exchange session date for a price observation.
 def observation_session_date(observation: dict) -> str:
     """Return the exchange-local session date, with legacy quote compatibility."""
     if "exchange_session_date" in observation:
@@ -500,6 +554,7 @@ def observation_session_date(observation: dict) -> str:
     return datetime.fromisoformat(observation["observed_at"]).date().isoformat()
 
 
+# Parse an epoch or ISO publication timestamp into UTC.
 def parse_news_date(value: object) -> datetime | None:
     """Parse Yahoo's epoch or ISO publication timestamp into UTC."""
     if isinstance(value, (int, float)):
@@ -518,6 +573,7 @@ def parse_news_date(value: object) -> datetime | None:
     return None
 
 
+# Normalize a Yahoo news result into the fields used by the script.
 def normalize_news_item(item: dict) -> dict | None:
     """Normalize legacy and current Yahoo Finance news response shapes."""
     content = item.get("content")
@@ -577,6 +633,7 @@ def normalize_news_item(item: dict) -> dict | None:
     }
 
 
+# Find Yahoo news associated with a specific ticker and move date.
 def fetch_related_news(
     ticker: str, move_date: date, company: str | None = None
 ) -> list[dict]:
@@ -665,6 +722,7 @@ def fetch_related_news(
     )
 
     def days_from_move(article: dict) -> int:
+        # Calculate how many calendar days an article is from the move date.
         return abs(
             (
                 datetime.fromisoformat(article["published_at"]).date()
@@ -688,6 +746,7 @@ def fetch_related_news(
     )[:1]
 
 
+# Store one observed close in the SQLite database and return its snapshot ID.
 def store_snapshot(quote: dict, database_path: Path) -> int:
     """Append a quote to the database and return its snapshot ID."""
     captured_at = datetime.now(timezone.utc).isoformat()
@@ -737,6 +796,7 @@ def store_snapshot(quote: dict, database_path: Path) -> int:
         return cursor.lastrowid
 
 
+# Associate a normalized news article with a stored price snapshot.
 def store_news_item(
     article: dict, snapshot_id: int, database_path: Path
 ) -> None:
@@ -759,6 +819,7 @@ def store_news_item(
         )
 
 
+# Add an explicitly confirmed symbol to the watch registry.
 def add_watched_symbol(quote: dict, confirmed_ticker: str, database_path: Path) -> dict:
     """Add an explicitly confirmed Yahoo Finance symbol to the watch registry."""
     resolved_ticker = str(quote["ticker"]).upper()
@@ -808,6 +869,7 @@ def add_watched_symbol(quote: dict, confirmed_ticker: str, database_path: Path) 
     }
 
 
+# Escape text before it is inserted into Markdown report content.
 def escape_markdown_text(value: str) -> str:
     """Escape untrusted text before including it in a Markdown report."""
     for character in ("\\", "`", "*", "_", "{", "}", "[", "]", "<", ">", "|"):
@@ -815,6 +877,7 @@ def escape_markdown_text(value: str) -> str:
     return value.replace("\n", " ").replace("\r", " ")
 
 
+# Create a dated Markdown report describing a failed symbol check.
 def write_error_report(report_dir: Path, brand: str, reason: str,
                        ticker: str | None = None,
                        baseline_unchanged: bool = False) -> Path:
@@ -845,6 +908,7 @@ def write_error_report(report_dir: Path, brand: str, reason: str,
     return report_path
 
 
+# Format the period summary, skipping comparisons across splits.
 def format_quote(quote: dict) -> str:
     """Format the period summary, skipping comparisons across splits."""
     precision = quote["price_hint"]
@@ -875,6 +939,7 @@ def format_quote(quote: dict) -> str:
     )
 
 
+# Format significant moves and related news as CLI lines.
 def format_move_news(quote, moves, news_by_move, news_errors):
     """Format significant moves and related news for CLI output."""
     lines = []
@@ -921,6 +986,7 @@ def format_move_news(quote, moves, news_by_move, news_errors):
     return lines
 
 
+# Write a Markdown stock-performance report to disk.
 def write_report(quote, report_dir, requested_start, requested_end,
                 moves=None, news_by_move=None, news_errors=None):
     """Write a split-aware Markdown stock performance report."""
@@ -1014,6 +1080,7 @@ def write_report(quote, report_dir, requested_start, requested_end,
     return report_path
 
 
+# Resolve a brand or ticker through an offline fixture or Yahoo Finance.
 def resolve_equity(brand: str) -> dict:
     """Resolve a brand or ticker through a fixture or Yahoo Finance."""
     if FIXTURE_DATA is not None:
@@ -1052,6 +1119,7 @@ def resolve_equity(brand: str) -> dict:
     return {"brand": brand, "ticker": ticker, "company": company}
 
 
+# Check a watched symbol against its saved baseline and update it when valid.
 def check_watched_symbol(resolved: dict, threshold_percent: float, database_path: Path) -> dict:
     """Check a watched symbol and establish or update its session baseline."""
     ticker = str(resolved["ticker"]).upper()
@@ -1163,6 +1231,7 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
     }
 
 
+# Fetch, store, analyze, and report one brand independently.
 def summarize_brand(brand: str, start_date: date, end_date: date,
                     database_path: Path, resolved: dict) -> None:
     """Fetch, save, and report one brand without coupling it to other brands."""
@@ -1210,6 +1279,7 @@ def summarize_brand(brand: str, start_date: date, end_date: date,
 FIXTURE_DATA = None
 
 
+# Load and validate a local offline fixture JSON file.
 def load_fixture(path: str | None) -> dict | None:
     """Load and validate a local offline fixture; live Yahoo access remains the default."""
     if not path:
@@ -1229,6 +1299,7 @@ def load_fixture(path: str | None) -> dict | None:
     return fixture
 
 
+# Match a brand or ticker to an entry in the offline fixture.
 def fixture_symbol(brand: str) -> dict:
     """Find a fixture entry by ticker or configured brand name."""
     if FIXTURE_DATA is None:
@@ -1244,6 +1315,7 @@ def fixture_symbol(brand: str) -> dict:
     return {}
 
 
+# Convert a fixture entry into the quote shape used by the watcher.
 def fixture_quote(entry: dict, brand: str) -> dict:
     """Convert a fixture symbol entry to the normal resolved quote shape."""
     if entry.get("error"):
@@ -1283,6 +1355,7 @@ def fixture_quote(entry: dict, brand: str) -> dict:
     }
 
 
+# Parse arguments and dispatch the selected CLI command.
 def main() -> int:
     """Parse the requested command and execute its action."""
     args = build_parser().parse_args()
