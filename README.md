@@ -69,7 +69,7 @@ It prints net and percentage changes plus significant moves, searches Yahoo Fina
 
 ### Price data source, retrieval, and coverage
 
-Yahoo Finance is the sole source for the script's price series. The script resolves the requested name through Yahoo Finance's search JSON endpoint, then requests daily chart JSON for the returned equity ticker over the requested date range. It reads the ticker symbol, company name, currency and price precision metadata, chart timestamps, and daily `close` values. Those daily closes are the values stored and compared. See [references/yahoo-finance-prices.md](references/yahoo-finance-prices.md) for endpoint details and coverage limitations.
+Yahoo Finance is the sole source for the script's price series. It resolves the requested name, retrieves daily chart data, and converts each observation to Canadian dollars (CAD) using Yahoo Finance historical source-currency/CAD closes. If a chart is already quoted in CAD, no conversion is needed. See [references/yahoo-finance-prices.md](references/yahoo-finance-prices.md) for retrieval and coverage details.
 
 Choose a different lookback in calendar months; `--fromdate` can also set the range's end date:
 
