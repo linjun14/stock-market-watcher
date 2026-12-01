@@ -83,7 +83,7 @@ For example, fetch the six months ending on the specified date:
 python3 scripts/stock_watcher.py price --brand "Microsoft" --months 6 --fromdate 2025-11-16
 ```
 
-`--fromdate` defaults to the current date and sets the range end; `--months` defaults to `1` and determines how far back to fetch. The month count must be a positive whole number. Reported net change uses the first and last available daily closing prices within the requested interval, which can differ from the exact boundary dates when markets are closed.
+`--fromdate` defaults to the current date and sets the range end; `--months` defaults to `1` and determines how far back to fetch. The month count must be a positive whole number. Reported net change uses the first and last available daily closing prices within the requested interval. Daily volatility is the population standard deviation of close-to-close percentage returns between consecutive trading sessions and is reported as a percentage; it is not annualized.
 
 ## End-to-End Workflows
 

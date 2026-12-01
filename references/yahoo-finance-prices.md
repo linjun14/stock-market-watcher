@@ -76,3 +76,16 @@ weekend retrieval timestamps. FX availability or an unsupported/missing source
 currency can prevent conversion even if the stock history itself is available.
 For a chart already denominated in CAD, no FX conversion is applied. The report
 identifies the original source-currency basis and CAD result.
+
+## Trend metrics
+
+Daily volatility is the population standard deviation of close-to-close
+percentage returns between consecutive available trading sessions:
+
+`((current close - previous close) / previous close) * 100`
+
+The result is expressed as a percentage. A period with fewer than two valid
+returns reports volatility as `N/A`; with exactly one valid return, volatility
+is `0.00%`. Returns spanning an identified stock split are excluded for
+unadjusted price series; split-adjusted series may include valid comparable
+returns. The metric is not annualized.

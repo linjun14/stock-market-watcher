@@ -9,6 +9,7 @@ import errno
 import json
 import re
 import sqlite3
+import statistics
 import sys
 import time as retry_time
 from pathlib import Path
@@ -570,6 +571,28 @@ def significant_moves(quote: dict) -> list[dict]:
     return moves[:TOP_PRICE_CHANGE_COUNT]
 
 
+# Calculate daily volatility for valid consecutive close-to-close percentage returns.
+def calculate_daily_volatility(quote: dict) -> float | None:
+    """Return population standard deviation of close-to-close percentage returns."""
+    observations = sorted(quote["observations"], key=observation_session_date)
+    returns = []
+    for previous, current in zip(observations, observations[1:]):
+        if not previous["price"]:
+            continue
+        pair_quote = {
+            "price_basis": quote.get("price_basis", "unadjusted"),
+            "split_dates": quote.get("split_dates", []),
+        }
+        if not comparison_is_valid(pair_quote, previous, current):
+            continue
+        returns.append((current["price"] - previous["price"]) / previous["price"] * 100)
+    if not returns:
+        return None
+    if len(returns) == 1:
+        return 0.0
+    return statistics.pstdev(returns)
+
+
 # Return the exchange session date for a price observation.
 def observation_session_date(observation: dict) -> str:
     """Return the exchange-local session date, with legacy quote compatibility."""
@@ -922,6 +945,57 @@ def write_error_report(report_dir: Path, brand: str, reason: str,
     return report_path
 
 
+# Create a dated Markdown report describing a successful watch-check result.
+def write_watch_check_report(report_dir: Path, ticker: str, company: str,
+                             result: dict, threshold_percent: float,
+                             currency: str = "CAD") -> Path:
+    """Write a concise watch-check report for a successfully checked symbol."""
+    filename_symbol = re.sub(r"[^A-Za-z0-9.-]+", "_", ticker).strip("_.-")
+    filename_symbol = filename_symbol.upper() or "UNKNOWN"
+    report_date = datetime.now(timezone.utc).strftime("%Y%m%d")
+    report_path = report_dir / f"{filename_symbol}_{report_date}_watch-check.md"
+    report_dir.mkdir(parents=True, exist_ok=True)
+
+    lines = [
+        f"# Watch check: {escape_markdown_text(company)} ({escape_markdown_text(ticker)})",
+        "",
+        f"- Session: {result['new_session_date']}",
+        f"- Latest close: {result['new_price']:,.2f} {currency}",
+        f"- Threshold: {threshold_percent:.2f}%",
+    ]
+
+    if result["baseline_established"]:
+        lines.extend([
+            "- Status: Baseline established",
+            "- Alert: no",
+            "- Net change: N/A",
+            "- Percentage change: N/A",
+        ])
+    elif result.get("same_session"):
+        lines.extend([
+            "- Status: Same session as the baseline",
+            "- Alert: no",
+            "- Net change: N/A",
+            "- Percentage change: N/A",
+        ])
+    elif result["percent_change"] is None:
+        lines.extend([
+            f"- Status: Comparison skipped ({result['reason']})",
+            "- Alert: no",
+            "- Net change: N/A",
+            "- Percentage change: N/A",
+        ])
+    else:
+        lines.extend([
+            f"- Net change: {result['net_change']:+,.2f} {currency}",
+            f"- Percentage change: {result['percent_change']:+.2f}%",
+            f"- Alert: {'yes' if result['flag'] else 'no'}",
+        ])
+
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return report_path
+
+
 # Format the period summary, skipping comparisons across splits.
 def format_quote(quote: dict) -> str:
     """Format the period summary, skipping comparisons across splits."""
@@ -935,6 +1009,12 @@ def format_quote(quote: dict) -> str:
     start_text = observation_session_date(first)
     end_text = observation_session_date(last)
     source = quote.get("source", "Yahoo Finance")
+    daily_volatility = calculate_daily_volatility(quote)
+    volatility_text = (
+        f"; daily volatility {daily_volatility:.2f}%"
+        if daily_volatility is not None
+        else "; daily volatility N/A"
+    )
     if not comparison_is_valid(quote, first, last):
         split_text = ", ".join(quote.get("split_dates", [])) or "a stock split"
         return (
@@ -948,7 +1028,8 @@ def format_quote(quote: dict) -> str:
     return (
         f"{quote['company']} ({quote['ticker']}): net change "
         f"{net_change:+,.{precision}f} CAD ({percent_change:+.2f}%) "
-        f"from {start_text} to {end_text}; {len(observations)} daily closing prices "
+        f"from {start_text} to {end_text}; {len(observations)} daily closing prices"
+        f"{volatility_text} "
         f"(price basis: {basis}; source: {source})"
     )
 
@@ -969,6 +1050,7 @@ def write_report(quote, report_dir, requested_start, requested_end,
     percent_change = net_change / first["price"] * 100 if comparable and net_change is not None and first["price"] else None
     split_dates = ", ".join(quote.get("split_dates", []))
     source = quote.get("source", "Yahoo Finance")
+    daily_volatility = calculate_daily_volatility(quote)
 
     lines = [
         f"# {quote['company']} ({quote['ticker']}) stock performance",
@@ -989,11 +1071,17 @@ def write_report(quote, report_dir, requested_start, requested_end,
         lines.extend([
             f"- Net change: {net_change:+,.{precision}f} CAD",
             f"- Percentage change: {percent_change:+.2f}%",
+            (
+                f"- Daily volatility: {daily_volatility:.2f}%"
+                if daily_volatility is not None
+                else "- Daily volatility: N/A"
+            ),
         ])
     else:
         lines.extend([
             "- Net change: N/A - comparison skipped across a stock split",
             "- Percentage change: N/A - not comparable across a stock split",
+            "- Daily volatility: N/A",
             f"- Split date(s): {split_dates}",
         ])
 
@@ -1014,8 +1102,8 @@ def write_report(quote, report_dir, requested_start, requested_end,
             lines.append("- No related news article was returned by Yahoo Finance; "
                          "historical search coverage may be incomplete.")
         for article in news_by_move.get(move_date, []):
-            published_date = datetime.fromisoformat(article["published_at"]).strftime("%Y-%m-%d")
-            lines.append(f"- [{article['title']}]({article['url']}) - {article['publisher']}, {published_date}")
+            store = datetime.fromisoformat(article["published_at"]).strftime("%Y-%m-%d")
+            lines.append(f"- [{article['title']}]({article['url']}) - {article['publisher']}, {store}")
             if article.get("summary"):
                 lines.append(f"  - {article['summary']}")
             else:
@@ -1122,6 +1210,7 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
     )
     observations = sorted(quote["observations"], key=observation_session_date)
     latest = observations[-1]
+    latest_snapshot_stored = store_snapshot({**quote, **latest}, database_path)
     new_price = latest["price"]
     new_session_date = observation_session_date(latest)
     baseline_price, baseline_session_date = row
@@ -1146,6 +1235,8 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
             "net_change": 0.0,
             "percent_change": 0.0,
             "threshold_percent": threshold_percent,
+            "latest_snapshot_id": latest_snapshot_stored,
+            "currency": quote["currency"],
         }
 
     if baseline_session_date is not None and new_session_date == baseline_session_date:
@@ -1158,7 +1249,7 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
             "net_change": None,
             "percent_change": None,
             "threshold_percent": threshold_percent,
-            "reason": "no new trading session",
+            "currency": quote["currency"],
         }
 
     pair = {
@@ -1178,6 +1269,8 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
             "net_change": None,
             "percent_change": None,
             "threshold_percent": threshold_percent,
+            "latest_snapshot_id": latest_snapshot_stored,
+            "currency": quote["currency"],
             "reason": "comparison skipped across a stock split",
         }
 
@@ -1206,6 +1299,8 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
         "net_change": net_change,
         "percent_change": percent_change,
         "threshold_percent": threshold_percent,
+        "latest_snapshot_id": latest_snapshot_stored,
+        "currency": quote["currency"],
     }
 
 
@@ -1471,15 +1566,15 @@ def main() -> int:
                     f"{result['new_price']:.2f} on {result['new_session_date']}; "
                     "no alert on the first check."
                 )
-            elif result["percent_change"] is None:
-                print(
-                    f"Comparison skipped for {resolved['ticker']}: "
-                    f"{result['reason']}."
-                )
             elif result.get("same_session"):
                 print(
                     f"No changes for {resolved['ticker']}: "
                     f"session {result['new_session_date']} matches the baseline session."
+                )
+            elif result["percent_change"] is None:
+                print(
+                    f"Comparison skipped for {resolved['ticker']}: "
+                    f"{result['reason']}."
                 )
             else:
                 sign = "+" if result["net_change"] >= 0 else "-"
@@ -1490,6 +1585,16 @@ def main() -> int:
                     f"session: {result['new_session_date']}; "
                     f"flag: {'yes' if result['flag'] else 'no'}"
                 )
+
+            report_path = write_watch_check_report(
+                Path.cwd() / REPORTS_DIR_NAME,
+                resolved["ticker"],
+                resolved["company"],
+                result,
+                args.threshold_percent,
+                result.get("currency", "CAD"),
+            )
+            print(f"Report: {format_runtime_path(report_path)}")
         return 1 if had_errors else 0
 
     return 2
