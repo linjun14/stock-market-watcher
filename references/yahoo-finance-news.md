@@ -13,10 +13,10 @@ and then searches ticker and company with each of the surrounding six dates,
 stopping early when a near-date candidate is found. Search terms are keywords,
 not an archive date filter: the endpoint may return only recent items and does
 not establish access to Yahoo Finance's complete historical archive. The script
-prioritizes results published within three calendar days of the move. If none
-are found, it returns up to three closest candidates from the results it could
-retrieve, explicitly marking them as outside the window and unverified. Network
-errors and rate limits stop or constrain the search rather than being bypassed.
+returns only candidates published within three calendar days of the move. If
+none are found, it provides date-bounded historical discovery queries for a
+permitted web search. Network errors and rate limits stop or constrain the
+search rather than being bypassed.
 
 When that search finds no suitable article, the agent should use a permitted
 web-search tool with `site:finance.yahoo.com`, ticker or company, relevant
