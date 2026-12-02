@@ -1,0 +1,4 @@
+interface:
+  display_name: "Stock Market Watcher"
+  short_description: "Summarize or explicitly watch a named company's stock"
+  default_prompt: "For [company or ticker], distinguish whether the user wants a historical stock summary or explicitly wants to watch/track the brand. For summaries, resolve Yahoo Finance, save timestamped closing-price snapshots, and write a report without adding a watch entry. For each significant move, follow the historical news search protocol and summarize suitable company or sector news in both the conversation and report. In the conversation, focus on supported article details instead of repeating generic disclaimers for each item; disclose snippet-only summaries and avoid unsupported causal claims. For watch requests, resolve Yahoo Finance, ask the user to confirm the exact ticker, and add only the confirmed symbol to the watch registry without fetching or saving price history."
