@@ -32,6 +32,17 @@ YAHOO_QUERY_HOSTS = (
 )
 
 
+class MultipleMatches(Exception):
+    """Raised when multiple equity candidates match the brand query."""
+    def __init__(self, brand: str, candidates: list):
+        self.brand = brand
+        self.candidates = candidates
+        super().__init__(
+            f"Multiple equity candidates found for {brand!r}; "
+            f"use --confirmed-ticker to specify which one."
+        )
+
+
 # Create the tables used for companies, price snapshots, news, and watched symbols.
 SCHEMA = """
 -- Store each tracked company and its unique ticker.
@@ -205,6 +216,11 @@ def add_price_arguments(parser: argparse.ArgumentParser,
         required=True,
         help="company or brand name (or stock ticker)",
         **brand_options,
+    )
+    parser.add_argument(
+        "--confirmed-ticker",
+        default=None,
+        help="ticker explicitly confirmed when multiple matches exist",
     )
     parser.add_argument(
         "--months",
@@ -1129,8 +1145,45 @@ def write_report(quote, report_dir, requested_start, requested_end,
     return report_path
 
 
-def resolve_equity(brand: str) -> dict:
-    """Resolve a brand or ticker through a fixture or Yahoo Finance."""
+def format_equity_candidates(candidates: list) -> None:
+    """Print a list of equity candidates for user selection."""
+    print("\nMultiple matches found for this search term. Which company did you mean?", file=sys.stderr)
+    for i, candidate in enumerate(candidates, 1):
+        company = (
+            candidate.get("longname")
+            or candidate.get("shortname")
+            or candidate.get("longName")
+            or candidate.get("shortName")
+            or "Unknown"
+        )
+        ticker = candidate.get("symbol", "?").upper()
+        print(f"  {i}. {company} ({ticker})", file=sys.stderr)
+    print(
+        "\nRetry with: --confirmed-ticker TICKER (e.g., --confirmed-ticker AAPL)",
+        file=sys.stderr,
+    )
+
+
+def validate_ticker_in_candidates(confirmed_ticker: str, candidates: list) -> dict:
+    """Validate that the confirmed ticker exists in the candidates and return it."""
+    confirmed_ticker = confirmed_ticker.strip().upper()
+    for candidate in candidates:
+        if str(candidate.get("symbol", "")).upper() == confirmed_ticker:
+            return candidate
+    # Ticker not in candidates - raise error
+    tickers = [str(c.get("symbol", "")).upper() for c in candidates]
+    raise ValueError(
+        f"Confirmed ticker {confirmed_ticker!r} not found in candidates: {', '.join(tickers)}"
+    )
+
+
+def resolve_equity(brand: str, confirmed_ticker: str = None) -> dict:
+    """Resolve a brand or ticker through a fixture or Yahoo Finance.
+    
+    If multiple equity matches are found and confirmed_ticker is None, raises MultipleMatches.
+    If confirmed_ticker is provided, validates and returns the matching candidate.
+    """
+
     if FIXTURE_DATA is not None:
         entry = fixture_symbol(brand)
         if not entry:
@@ -1155,11 +1208,36 @@ def resolve_equity(brand: str) -> dict:
     if not equity_matches:
         raise ValueError(f"No publicly traded stock was found for {brand!r}.")
 
-    match = next(
+    # If confirmed_ticker is provided first, validate and use it
+    if confirmed_ticker:
+        match = validate_ticker_in_candidates(confirmed_ticker, equity_matches)
+        ticker = str(match["symbol"]).strip().upper()
+        company = (
+            match.get("longname")
+            or match.get("shortname")
+            or match.get("longName")
+            or match.get("shortName")
+            or brand
+        )
+        return {"brand": brand, "ticker": ticker, "company": company}
+
+    # Try exact match first (when no confirmation provided)
+    exact_match = next(
         (quote for quote in equity_matches
          if str(quote["symbol"]).upper() == brand.strip().upper()),
-        equity_matches[0],
+        None,
     )
+    
+    # If we have an exact match, use it; if multiple candidates and no exact match, raise exception
+    if exact_match:
+        match = exact_match
+    elif len(equity_matches) > 1:
+        # Multiple candidates exist - require confirmation
+        raise MultipleMatches(brand, equity_matches)
+    else:
+        # Single candidate with no exact match - use it
+        match = equity_matches[0]
+
     ticker = str(match["symbol"]).strip().upper()
     company = (
         match.get("longname")
@@ -1454,13 +1532,18 @@ def main() -> int:
             print(f"Error: {error}", file=sys.stderr)
             return 1
         had_errors = False
+        confirmed_ticker = getattr(args, "confirmed_ticker", None)
         for brand in args.brand:
             resolved = None
             try:
-                resolved = resolve_equity(brand)
+                resolved = resolve_equity(brand, confirmed_ticker)
                 summarize_brand(
                     brand, start_date, end_date, database_path, resolved
                 )
+            except MultipleMatches as multi_error:
+                # Show candidates and ask user to confirm
+                format_equity_candidates(multi_error.candidates)
+                had_errors = True
             except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
                 had_errors = True
                 failed_ticker = resolved["ticker"] if resolved else None
@@ -1486,14 +1569,19 @@ def main() -> int:
     if args.command == "watch":
         try:
             database_path = initialize_project()
-            resolved = resolve_equity(args.brand)
+            confirmed_ticker = getattr(args, "confirmed_ticker", None)
+            resolved = resolve_equity(args.brand, confirmed_ticker)
             watched = add_watched_symbol(
-                resolved, args.confirmed_ticker, database_path
+                resolved, confirmed_ticker, database_path
             )
             print(
                 f"Watching {watched['company']} ({watched['ticker']}); "
                 f"Yahoo Finance confirmed the symbol."
             )
+        except MultipleMatches as multi_error:
+            # Show candidates and ask user to confirm
+            format_equity_candidates(multi_error.candidates)
+            return 1
         except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
             print(f"Error: {error}", file=sys.stderr)
             return 1
@@ -1514,6 +1602,11 @@ def main() -> int:
                 result = check_watched_symbol(
                     resolved, args.threshold_percent, database_path
                 )
+            except MultipleMatches as multi_error:
+                # Show candidates and ask user to confirm
+                had_errors = True
+                format_equity_candidates(multi_error.candidates)
+                continue
             except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
                 had_errors = True
                 ticker = resolved["ticker"] if resolved else None
