@@ -65,17 +65,12 @@ observations, or validate data latency. Yahoo Finance data can be delayed.
 Treat results as historical data, confirm the resolved ticker and observation
 dates, and do not rely on them as a real-time quote.
 
-## Currency conversion
+## Currency
 
-All returned and stored stock observations are presented in Canadian dollars
-(CAD). For a chart quoted in another currency, the script fetches daily
-`close` values for the matching `{SOURCE}CAD=X` Yahoo Finance FX symbol and
-multiplies each stock close by the latest available FX close on or before that
-stock's exchange session date. The script uses session dates rather than
-weekend retrieval timestamps. FX availability or an unsupported/missing source
-currency can prevent conversion even if the stock history itself is available.
-For a chart already denominated in CAD, no FX conversion is applied. The report
-identifies the original source-currency basis and CAD result.
+The script preserves the currency supplied in Yahoo Finance chart metadata.
+Prices, snapshots, and reports use that currency without fetching an FX series
+or converting values. If chart metadata does not include a currency, the
+script labels it `UNKNOWN` rather than guessing.
 
 ## Trend metrics
 

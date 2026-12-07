@@ -1,9 +1,2 @@
 .state/
 reports/
-tests/*
-!tests/test_runtime_paths.py
-!tests/test_network_resolution.py
-test_stock_watcher.py
-.gitignore
-__pycache__/
-scripts/__pycache__/

@@ -421,10 +421,7 @@ def fetch_stock_history(brand: str, start_date: date, end_date: date,
         quote = fixture_quote(entry, brand)
         if not quote["observations"]:
             raise ValueError(f"No historical closing prices are available for {ticker}.")
-        fixture_quote_result = dict(quote)
-        fixture_quote_result["currency"] = "CAD"
-        fixture_quote_result["conversion_source_currency"] = "USD"
-        return fixture_quote_result
+        return quote
     period1 = int(datetime.combine(start_date, time.min, timezone.utc).timestamp())
     period2 = int(
         datetime.combine(end_date + timedelta(days=1), time.min, timezone.utc).timestamp()
@@ -491,7 +488,7 @@ def fetch_stock_history(brand: str, start_date: date, end_date: date,
     if not observations:
         raise ValueError(f"No historical closing prices are available for {ticker}.")
 
-    return convert_quote_to_cad({
+    return {
         "brand": brand,
         "ticker": ticker,
         "company": metadata.get("longName") or metadata.get("shortName") or brand,
@@ -500,7 +497,7 @@ def fetch_stock_history(brand: str, start_date: date, end_date: date,
         "price_basis": "unadjusted",
         "split_dates": extract_split_dates(results[0]),
         "observations": observations,
-    }, start_date, end_date)
+    }
 
 
 def extract_split_dates(chart_result: dict) -> list[str]:
@@ -933,7 +930,7 @@ def write_error_report(report_dir: Path, brand: str, reason: str,
 
 def write_watch_check_report(report_dir: Path, ticker: str, company: str,
                              result: dict, threshold_percent: float,
-                             currency: str = "CAD") -> Path:
+                             currency: str) -> Path:
     """Write a concise watch-check report for a successfully checked symbol."""
     filename_symbol = re.sub(r"[^A-Za-z0-9.-]+", "_", ticker).strip("_.-")
     filename_symbol = filename_symbol.upper() or "UNKNOWN"
@@ -993,6 +990,7 @@ def format_quote(quote: dict) -> str:
     start_text = observation_session_date(first)
     end_text = observation_session_date(last)
     source = quote.get("source", "Yahoo Finance")
+    currency = quote["currency"]
     daily_volatility = calculate_daily_volatility(quote)
     volatility_text = (
         f"; daily volatility {daily_volatility:.2f}%"
@@ -1005,13 +1003,13 @@ def format_quote(quote: dict) -> str:
             f"{quote['company']} ({quote['ticker']}): price comparison skipped "
             f"because the unadjusted series spans {split_text}; "
             f"period {start_text} to {end_text}; {len(observations)} daily closes "
-            f"(price basis: {basis}; currency: CAD; source: {source})"
+            f"(price basis: {basis}; currency: {currency}; source: {source})"
         )
     net_change = last["price"] - first["price"]
     percent_change = net_change / first["price"] * 100 if first["price"] else 0
     return (
         f"{quote['company']} ({quote['ticker']}): net change "
-        f"{net_change:+,.{precision}f} CAD ({percent_change:+.2f}%) "
+        f"{net_change:+,.{precision}f} {currency} ({percent_change:+.2f}%) "
         f"from {start_text} to {end_text}; {len(observations)} daily closing prices"
         f"{volatility_text} "
         f"(price basis: {basis}; source: {source})"
@@ -1033,6 +1031,7 @@ def write_report(quote, report_dir, requested_start, requested_end,
     percent_change = net_change / first["price"] * 100 if comparable and net_change is not None and first["price"] else None
     split_dates = ", ".join(quote.get("split_dates", []))
     source = quote.get("source", "Yahoo Finance")
+    currency = quote["currency"]
     daily_volatility = calculate_daily_volatility(quote)
 
     lines = [
@@ -1042,17 +1041,17 @@ def write_report(quote, report_dir, requested_start, requested_end,
         f"- Available data: {observation_session_date(first)} to {observation_session_date(last)}",
         f"- Price basis: {basis}",
         "- Price basis note: unadjusted means Yahoo Finance raw closes; split-adjusted means historical closes are aligned for splits.",
-        "- Currency: CAD",
-        "- Source: " + (source + " historical daily closing prices converted to CAD" if source != "Yahoo Finance" else "Yahoo Finance historical daily closing prices converted to CAD"),
+        f"- Currency: {currency}",
+        f"- Source: {source} historical daily closing prices",
         "",
         "## Summary Metrics",
         "",
-        f"- Starting close ({observation_session_date(first)}): {first['price']:,.{precision}f} CAD",
-        f"- Ending close ({observation_session_date(last)}): {last['price']:,.{precision}f} CAD",
+        f"- Starting close ({observation_session_date(first)}): {first['price']:,.{precision}f} {currency}",
+        f"- Ending close ({observation_session_date(last)}): {last['price']:,.{precision}f} {currency}",
     ]
     if comparable:
         lines.extend([
-            f"- Net change: {net_change:+,.{precision}f} CAD",
+            f"- Net change: {net_change:+,.{precision}f} {currency}",
             f"- Percentage change: {percent_change:+.2f}%",
             (
                 f"- Daily volatility: {daily_volatility:.2f}%"
@@ -1077,7 +1076,7 @@ def write_report(quote, report_dir, requested_start, requested_end,
         lines.extend([
             f"### {move_date}: {move['percent_change']:+.2f}%",
             "",
-            f"- Close-to-close change: {move['change']:+,.{precision}f} CAD",
+            f"- Close-to-close change: {move['change']:+,.{precision}f} {currency}",
         ])
         if move_date in news_errors:
             lines.append(f"- Related news lookup failed: {news_errors[move_date]}")
@@ -1117,7 +1116,7 @@ def write_report(quote, report_dir, requested_start, requested_end,
             )
         lines.append("")
 
-    lines.extend(["", "## Daily Closing Prices", "", "| Date | Close (CAD) |", "| --- | ---: |"])
+    lines.extend(["", "## Daily Closing Prices", "", f"| Date | Close ({currency}) |", "| --- | ---: |"])
     for observation in observations:
         lines.append(
             f"| {observation_session_date(observation)} | "
@@ -1571,7 +1570,7 @@ def main() -> int:
                 resolved["company"],
                 result,
                 args.threshold_percent,
-                result.get("currency", "CAD"),
+                result["currency"],
             )
             print(f"Report: {format_runtime_path(report_path)}")
         return 1 if had_errors else 0
@@ -1587,7 +1586,7 @@ def format_move_news(quote, moves, news_by_move, news_errors):
         lines.append(
             f"Significant move on {move_date.isoformat()}: "
             f"{move['percent_change']:+.2f}% "
-            f"({move['change']:+,.2f} CAD)."
+            f"({move['change']:+,.2f} {quote['currency']})."
         )
         if move_date.isoformat() in news_errors:
             lines.append(
@@ -1633,68 +1632,6 @@ def format_move_news(quote, moves, news_by_move, news_errors):
             ):
                 lines.append(f"  Historical discovery query: {query}")
     return lines
-
-
-# Exchange rate helpers for CAD conversion.
-def fetch_cad_rates(source_currency: str, start_date: date, end_date: date) -> dict[date, float]:
-    """Fetch completed Yahoo Finance source-currency-to-CAD daily closes."""
-    source = source_currency.strip().upper()
-    if source == "CAD":
-        return {}
-    if not re.fullmatch(r"[A-Z]{3}", source):
-        raise ValueError(f"Cannot convert unsupported source currency {source_currency!r} to CAD.")
-
-    period1 = int(datetime.combine(start_date, time.min, timezone.utc).timestamp())
-    period2 = int(datetime.combine(end_date + timedelta(days=1), time.min, timezone.utc).timestamp())
-    symbol = f"{source}CAD=X"
-    chart_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?" + urlencode(
-        {"period1": period1, "period2": period2, "interval": "1d"}
-    )
-    chart_data = fetch_json(chart_url)
-    chart = chart_data.get("chart", {})
-    if chart.get("error"):
-        raise ValueError(f"Could not retrieve the {source}/CAD exchange rate.")
-    results = chart.get("result") or []
-    if not results:
-        raise ValueError(f"No {source}/CAD exchange-rate history was available.")
-
-    timestamps = results[0].get("timestamp") or []
-    quote_data = results[0].get("indicators", {}).get("quote", [{}])[0]
-    closes = quote_data.get("close", [])
-    rates = {}
-    for timestamp, rate in zip(timestamps, closes):
-        if isinstance(timestamp, (int, float)) and isinstance(rate, (int, float)) and rate > 0:
-            rate_date = datetime.fromtimestamp(timestamp, timezone.utc).date()
-            rates[rate_date] = float(rate)
-    if not rates:
-        raise ValueError(f"No numeric {source}/CAD exchange-rate closes were available.")
-    return rates
-
-
-def convert_quote_to_cad(quote: dict, start_date: date, end_date: date) -> dict:
-    """Return a copy of a quote with every stock observation in CAD."""
-    source_currency = str(quote.get("currency") or "UNKNOWN").strip().upper()
-    converted = dict(quote)
-    if source_currency == "CAD":
-        converted["currency"] = "CAD"
-        converted["conversion_source_currency"] = "CAD"
-        return converted
-
-    rates = fetch_cad_rates(source_currency, start_date, end_date)
-    rate_dates = sorted(rates)
-    converted_observations = []
-    for observation in quote["observations"]:
-        session_date = date.fromisoformat(observation_session_date(observation))
-        eligible = [rate_date for rate_date in rate_dates if rate_date <= session_date]
-        rate_date = eligible[-1] if eligible else rate_dates[0]
-        converted_observation = dict(observation)
-        converted_observation["price"] = float(observation["price"]) * rates[rate_date]
-        converted_observations.append(converted_observation)
-
-    converted["observations"] = converted_observations
-    converted["currency"] = "CAD"
-    converted["conversion_source_currency"] = source_currency
-    return converted
 
 
 if __name__ == "__main__":
