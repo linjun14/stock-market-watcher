@@ -998,6 +998,13 @@ def write_watch_check_report(report_dir: Path, ticker: str, company: str,
             "- Net change: N/A",
             "- Percentage change: N/A",
         ])
+    elif result.get("older_session"):
+            lines.extend([
+                "- Status: Older session than the baseline",
+                "- Alert: no",
+                "- Net change: N/A",
+                "- Percentage change: N/A",
+            ])
     elif result["percent_change"] is None:
         lines.extend([
             f"- Status: Comparison skipped ({result['reason']})",
@@ -1349,6 +1356,21 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
             "currency": quote["currency"],
         }
 
+    if baseline_session_date is not None and new_session_date < baseline_session_date:
+        return {
+            "baseline_established": False,
+            "older_session": True,
+            "flag": False,
+            "new_price": new_price,
+            "new_session_date": new_session_date,
+            "net_change": None,
+            "percent_change": None,
+            "threshold_percent": threshold_percent,
+            "latest_snapshot_id": latest_snapshot_stored,
+            "currency": quote["currency"],
+            "reason": "older exchange session than current baseline",
+        }
+
     pair = {
         "price_basis": "unadjusted",
         "split_dates": quote.get("split_dates", []),
@@ -1688,6 +1710,11 @@ def main() -> int:
                 print(
                     f"No changes for {resolved['ticker']}: "
                     f"session {result['new_session_date']} matches the baseline session."
+                )
+            elif result.get("older_session"):
+                print(
+                    f"Skipped for {resolved['ticker']}: "
+                    f"session {result['new_session_date']} is older than the baseline session."
                 )
             elif result["percent_change"] is None:
                 print(
