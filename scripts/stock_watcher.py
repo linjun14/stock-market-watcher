@@ -20,7 +20,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Runtime paths are relative to the caller's working directory, not the skill.
 STATE_DIR_NAME = ".state"
+STATE_DIR_FIXTURE = ".state_fixture"
 REPORTS_DIR_NAME = "reports"
+REPORTS_DIR_FIXTURE = "reports_fixture"
 DATABASE_NAME = "stock_market_watcher.db"
 TOP_PRICE_CHANGE_COUNT = 3
 NEWS_DATE_WINDOW_DAYS = 3
@@ -64,6 +66,9 @@ CREATE TABLE IF NOT EXISTS snapshots (
     currency TEXT NOT NULL,
     price_basis TEXT NOT NULL DEFAULT 'unadjusted'
         CHECK (price_basis IN ('split-adjusted', 'unadjusted')),
+    source_name TEXT NOT NULL DEFAULT 'yahoo finance'
+        CHECK (source_name IN ('yahoo finance', 'fixture')),
+    source_url TEXT,
     FOREIGN KEY (company_id) REFERENCES companies(company_id),
     UNIQUE(company_id, exchange_session_date, currency, price_basis)
 );
@@ -93,11 +98,15 @@ CREATE TABLE IF NOT EXISTS watched_symbols (
 """
 
 
-def initialize_project(project_root: Path | None = None) -> Path:
-    """Create runtime folders and initialize the SQLite database."""
+def initialize_project(project_root: Path | None = None, fixture_mode: bool = False) -> Path:
+    """Create runtime folders and initialize the SQLite database.
+    
+    When fixture_mode is True, uses separate .state_fixture/ and reports_fixture/ directories
+    to keep tutorial/fixture data isolated from live market data.
+    """
     root = (project_root if project_root is not None else Path.cwd()).resolve()
-    state_dir = root / STATE_DIR_NAME
-    reports_dir = root / REPORTS_DIR_NAME
+    state_dir = root / (STATE_DIR_FIXTURE if fixture_mode else STATE_DIR_NAME)
+    reports_dir = root / (REPORTS_DIR_FIXTURE if fixture_mode else REPORTS_DIR_NAME)
 
     state_dir.mkdir(parents=True, exist_ok=True)
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -437,7 +446,11 @@ def fetch_stock_history(brand: str, start_date: date, end_date: date,
         quote = fixture_quote(entry, brand)
         if not quote["observations"]:
             raise ValueError(f"No historical closing prices are available for {ticker}.")
+        # Add source information for fixture data
+        quote["source_name"] = "fixture"
+        quote["source_url"] = None
         return quote
+    
     period1 = int(datetime.combine(start_date, time.min, timezone.utc).timestamp())
     period2 = int(
         datetime.combine(end_date + timedelta(days=1), time.min, timezone.utc).timestamp()
@@ -513,6 +526,8 @@ def fetch_stock_history(brand: str, start_date: date, end_date: date,
         "price_basis": "unadjusted",
         "split_dates": extract_split_dates(results[0]),
         "observations": observations,
+        "source_name": "yahoo finance",
+        "source_url": chart_url,
     }
 
 
@@ -787,8 +802,12 @@ def historical_news_queries(ticker: str, company: str, move_date: date) -> list[
     ]
 
 
-def store_snapshot(quote: dict, database_path: Path) -> int:
-    """Append a quote to the database and return its snapshot ID."""
+def store_snapshot(quote: dict, database_path: Path, source_name: str = "yahoo finance", source_url: str = None) -> int:
+    """Append a quote to the database and return its snapshot ID.
+    
+    source_name: "yahoo finance" for live data or "fixture" for tutorial data
+    source_url: URL to the endpoint for live data, or None for fixtures
+    """
     captured_at = datetime.now(timezone.utc).isoformat()
 
     with closing(sqlite3.connect(database_path)) as connection, connection:
@@ -821,8 +840,9 @@ def store_snapshot(quote: dict, database_path: Path) -> int:
             """
             INSERT INTO snapshots (
                 company_id, captured_at, observed_at,
-                exchange_session_date, price, currency, price_basis
-            ) VALUES (?, ?, ?, ?, ?, ?, 'unadjusted')
+                exchange_session_date, price, currency, price_basis,
+                source_name, source_url
+            ) VALUES (?, ?, ?, ?, ?, ?, 'unadjusted', ?, ?)
             """,
             (
                 company_id,
@@ -831,6 +851,8 @@ def store_snapshot(quote: dict, database_path: Path) -> int:
                 session_date,
                 quote["price"],
                 quote["currency"],
+                source_name,
+                source_url,
             ),
         )
         return cursor.lastrowid
@@ -1046,7 +1068,8 @@ def write_report(quote, report_dir, requested_start, requested_end,
     net_change = last["price"] - first["price"] if comparable else None
     percent_change = net_change / first["price"] * 100 if comparable and net_change is not None and first["price"] else None
     split_dates = ", ".join(quote.get("split_dates", []))
-    source = quote.get("source", "Yahoo Finance")
+    source_name = quote.get("source_name", "Yahoo Finance")
+    source_url = quote.get("source_url")
     currency = quote["currency"]
     daily_volatility = calculate_daily_volatility(quote)
 
@@ -1058,13 +1081,20 @@ def write_report(quote, report_dir, requested_start, requested_end,
         f"- Price basis: {basis}",
         "- Price basis note: unadjusted means Yahoo Finance raw closes; split-adjusted means historical closes are aligned for splits.",
         f"- Currency: {currency}",
-        f"- Source: {source} historical daily closing prices",
+    ]
+    
+    if source_url:
+        lines.append(f"- Source: [{source_name}]({source_url}) historical daily closing prices")
+    else:
+        lines.append(f"- Source: {source_name} data")
+    
+    lines.extend([
         "",
         "## Summary Metrics",
         "",
         f"- Starting close ({observation_session_date(first)}): {first['price']:,.{precision}f} {currency}",
         f"- Ending close ({observation_session_date(last)}): {last['price']:,.{precision}f} {currency}",
-    ]
+    ])
     if comparable:
         lines.extend([
             f"- Net change: {net_change:+,.{precision}f} {currency}",
@@ -1273,7 +1303,11 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
     )
     observations = sorted(quote["observations"], key=observation_session_date)
     latest = observations[-1]
-    latest_snapshot_stored = store_snapshot({**quote, **latest}, database_path)
+    latest_snapshot_stored = store_snapshot(
+        {**quote, **latest}, database_path,
+        source_name=quote.get("source_name", "yahoo finance"),
+        source_url=quote.get("source_url")
+    )
     new_price = latest["price"]
     new_session_date = observation_session_date(latest)
     baseline_price, baseline_session_date = row
@@ -1368,13 +1402,17 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
 
 
 def summarize_brand(brand: str, start_date: date, end_date: date,
-                    database_path: Path, resolved: dict) -> None:
+                    database_path: Path, resolved: dict, reports_dir: Path | None = None) -> None:
     """Fetch, save, and report one brand without coupling it to other brands."""
+    if reports_dir is None:
+        reports_dir = Path.cwd() / REPORTS_DIR_NAME
     quote = fetch_stock_history(brand, start_date, end_date, resolved=resolved)
     snapshot_ids = {}
     for observation in quote["observations"]:
         snapshot_ids[observation["observed_at"]] = store_snapshot(
-            {**quote, **observation}, database_path
+            {**quote, **observation}, database_path,
+            source_name=quote.get("source_name", "yahoo finance"),
+            source_url=quote.get("source_url")
         )
     moves = significant_moves(quote)
     news_by_move = {}
@@ -1405,7 +1443,7 @@ def summarize_brand(brand: str, start_date: date, end_date: date,
             store_news_item(article, snapshot_id, database_path)
     report_path = write_report(
         quote,
-        Path.cwd() / REPORTS_DIR_NAME,
+        reports_dir,
         start_date,
         end_date,
         moves,
@@ -1513,32 +1551,40 @@ def main() -> int:
         print(f"Error: {error}", file=sys.stderr)
         return 1
 
+    fixture_mode = FIXTURE_DATA is not None
+
     if args.command == "init":
         try:
-            database_path = initialize_project()
+            database_path = initialize_project(fixture_mode=fixture_mode)
         except (OSError, sqlite3.Error) as error:
             print(f"Error: {error}", file=sys.stderr)
             return 1
-        print(f"Initialized .state/ at {Path.cwd() / STATE_DIR_NAME}")
-        print(f"Initialized reports/ at {Path.cwd() / REPORTS_DIR_NAME}")
+        state_dir = STATE_DIR_FIXTURE if fixture_mode else STATE_DIR_NAME
+        reports_dir = REPORTS_DIR_FIXTURE if fixture_mode else REPORTS_DIR_NAME
+        print(f"Initialized {state_dir}/ at {Path.cwd() / state_dir}")
+        print(f"Initialized {reports_dir}/ at {Path.cwd() / reports_dir}")
         print(f"Initialized SQLite database at {database_path}")
+        if fixture_mode:
+            print("(Fixture mode: data isolated from live market data)")
         return 0
 
     if args.command in {"price", "summarize"}:
         try:
-            database_path = initialize_project()
+            database_path = initialize_project(fixture_mode=fixture_mode)
             start_date, end_date = get_date_range(args.months, args.fromdate)
         except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
             print(f"Error: {error}", file=sys.stderr)
             return 1
         had_errors = False
         confirmed_ticker = getattr(args, "confirmed_ticker", None)
+        reports_dir = REPORTS_DIR_FIXTURE if fixture_mode else REPORTS_DIR_NAME
         for brand in args.brand:
             resolved = None
             try:
                 resolved = resolve_equity(brand, confirmed_ticker)
                 summarize_brand(
-                    brand, start_date, end_date, database_path, resolved
+                    brand, start_date, end_date, database_path, resolved,
+                    reports_dir=Path.cwd() / reports_dir
                 )
             except MultipleMatches as multi_error:
                 # Show candidates and ask user to confirm
@@ -1549,7 +1595,7 @@ def main() -> int:
                 failed_ticker = resolved["ticker"] if resolved else None
                 try:
                     error_report = write_error_report(
-                        Path.cwd() / REPORTS_DIR_NAME,
+                        Path.cwd() / reports_dir,
                         brand,
                         str(error),
                         failed_ticker,
@@ -1568,7 +1614,7 @@ def main() -> int:
 
     if args.command == "watch":
         try:
-            database_path = initialize_project()
+            database_path = initialize_project(fixture_mode=fixture_mode)
             confirmed_ticker = getattr(args, "confirmed_ticker", None)
             resolved = resolve_equity(args.brand, confirmed_ticker)
             watched = add_watched_symbol(
@@ -1589,11 +1635,12 @@ def main() -> int:
 
     if args.command == "watch-check":
         try:
-            database_path = initialize_project()
+            database_path = initialize_project(fixture_mode=fixture_mode)
         except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
             print(f"Error: {error}", file=sys.stderr)
             return 1
 
+        reports_dir = REPORTS_DIR_FIXTURE if fixture_mode else REPORTS_DIR_NAME
         had_errors = False
         for brand in args.brand:
             resolved = None
@@ -1612,7 +1659,7 @@ def main() -> int:
                 ticker = resolved["ticker"] if resolved else None
                 try:
                     error_report = write_error_report(
-                        Path.cwd() / REPORTS_DIR_NAME,
+                        Path.cwd() / reports_dir,
                         brand,
                         str(error),
                         ticker,
@@ -1658,7 +1705,7 @@ def main() -> int:
                 )
 
             report_path = write_watch_check_report(
-                Path.cwd() / REPORTS_DIR_NAME,
+                Path.cwd() / reports_dir,
                 resolved["ticker"],
                 resolved["company"],
                 result,
