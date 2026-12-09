@@ -95,6 +95,16 @@ CREATE TABLE IF NOT EXISTS watched_symbols (
     UNIQUE(company_id),
     FOREIGN KEY (company_id) REFERENCES companies(company_id)
 );
+
+-- Store historical split events by company to detect splits outside the current fetch window.
+CREATE TABLE IF NOT EXISTS splits (
+    split_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id INTEGER NOT NULL,
+    split_date TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    UNIQUE(company_id, split_date),
+    FOREIGN KEY (company_id) REFERENCES companies(company_id)
+);
 """
 
 
@@ -195,6 +205,23 @@ def initialize_project(project_root: Path | None = None, fixture_mode: bool = Fa
             connection.execute("ALTER TABLE watched_symbols ADD COLUMN baseline_price REAL")
         if "baseline_session_date" not in watch_columns:
             connection.execute("ALTER TABLE watched_symbols ADD COLUMN baseline_session_date TEXT")
+
+        splits_exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='splits'"
+        ).fetchone()
+        if not splits_exists:
+            connection.execute(
+                """
+                CREATE TABLE splits (
+                    split_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    company_id INTEGER NOT NULL,
+                    split_date TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    UNIQUE(company_id, split_date),
+                    FOREIGN KEY (company_id) REFERENCES companies(company_id)
+                )
+                """
+            )
 
         connection.execute(
             """
@@ -555,6 +582,46 @@ def comparison_is_valid(quote: dict, first: dict, last: dict) -> bool:
     )
 
 
+def comparison_is_valid_with_history(
+    quote: dict, first: dict, last: dict, ticker: str, database_path: Path
+) -> bool:
+    """Reject comparisons across split events, including historical splits from database."""
+    if quote.get("price_basis") == "split-adjusted":
+        return True
+    
+    start = date.fromisoformat(observation_session_date(first))
+    end = date.fromisoformat(observation_session_date(last))
+    
+    # Check splits in current fetch window
+    split_dates_in_fetch = quote.get("split_dates", [])
+    
+    # Check splits recorded in database
+    database_split_dates = []
+    try:
+        with closing(sqlite3.connect(database_path)) as connection:
+            rows = connection.execute(
+                """
+                SELECT s.split_date
+                FROM splits s
+                JOIN companies c ON s.company_id = c.company_id
+                WHERE c.ticker = ?
+                ORDER BY s.split_date
+                """,
+                (ticker,),
+            ).fetchall()
+            database_split_dates = [row[0] for row in rows]
+    except Exception:
+        pass
+    
+    # Combine both sources and check for splits in the range
+    all_split_dates = list(set(split_dates_in_fetch + database_split_dates))
+    
+    return not any(
+        start < date.fromisoformat(split_date) <= end
+        for split_date in all_split_dates
+    )
+
+
 def significant_moves(quote: dict) -> list[dict]:
     """Return the largest daily close-to-close moves, up to a fixed limit."""
     observations = sorted(quote["observations"], key=observation_session_date)
@@ -878,6 +945,36 @@ def store_news_item(
                 article["summary"],
             ),
         )
+
+
+def store_splits(ticker: str, split_dates: list[str], database_path: Path) -> None:
+    """Record historical split dates for a company."""
+    if not split_dates:
+        return
+    
+    captured_at = datetime.now(timezone.utc).isoformat()
+    
+    with closing(sqlite3.connect(database_path)) as connection, connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        company_id = connection.execute(
+            "SELECT company_id FROM companies WHERE ticker = ?",
+            (ticker,),
+        ).fetchone()
+        
+        if not company_id:
+            return
+        
+        company_id = company_id[0]
+        
+        for split_date in split_dates:
+            connection.execute(
+                """
+                INSERT INTO splits (company_id, split_date, recorded_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(company_id, split_date) DO NOTHING
+                """,
+                (company_id, split_date, captured_at),
+            )
 
 
 def add_watched_symbol(quote: dict, confirmed_ticker: str, database_path: Path) -> dict:
@@ -1308,6 +1405,10 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
         date.today(),
         resolved=resolved,
     )
+    
+    # Store any new splits discovered
+    store_splits(ticker, quote.get("split_dates", []), database_path)
+    
     observations = sorted(quote["observations"], key=observation_session_date)
     latest = observations[-1]
     latest_snapshot_stored = store_snapshot(
@@ -1379,7 +1480,21 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
         "price": baseline_price,
         "exchange_session_date": baseline_session_date,
     }
-    if not comparison_is_valid(pair, baseline, latest):
+    
+    # Check if comparison is valid using both current and historical splits
+    if not comparison_is_valid_with_history(pair, baseline, latest, ticker, database_path):
+        # Split detected: rebaseline silently without triggering an alert
+        with closing(sqlite3.connect(database_path)) as connection, connection:
+            connection.execute(
+                """
+                UPDATE watched_symbols
+                SET baseline_price = ?, baseline_session_date = ?
+                WHERE company_id = (
+                    SELECT company_id FROM companies WHERE ticker = ?
+                )
+                """,
+                (new_price, new_session_date, ticker),
+            )
         return {
             "baseline_established": False,
             "flag": False,
@@ -1390,7 +1505,7 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
             "threshold_percent": threshold_percent,
             "latest_snapshot_id": latest_snapshot_stored,
             "currency": quote["currency"],
-            "reason": "comparison skipped across a stock split",
+            "reason": "baseline reestablished after stock split",
         }
 
     net_change = new_price - baseline_price
