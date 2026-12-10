@@ -1668,7 +1668,6 @@ def fixture_quote(entry: dict, brand: str) -> dict:
         "source": "Local fixture",
     }
 
-
 def format_runtime_path(path: Path) -> str:
     """Return a concise working-directory-relative path when possible."""
     try:
