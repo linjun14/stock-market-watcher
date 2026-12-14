@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     exchange_session_date TEXT NOT NULL,
     price REAL NOT NULL,
     currency TEXT NOT NULL,
+    exchange TEXT NOT NULL DEFAULT 'Unavailable',
     price_basis TEXT NOT NULL DEFAULT 'unadjusted'
         CHECK (price_basis IN ('split-adjusted', 'unadjusted')),
     source_name TEXT NOT NULL DEFAULT 'yahoo finance'
@@ -160,6 +161,11 @@ def initialize_project(project_root: Path | None = None, fixture_mode: bool = Fa
                 "ALTER TABLE snapshots ADD COLUMN price_basis TEXT "
                 "NOT NULL DEFAULT 'unadjusted' "
                 "CHECK (price_basis IN ('split-adjusted', 'unadjusted'))"
+            )
+        if "exchange" not in snapshot_columns:
+            connection.execute(
+                "ALTER TABLE snapshots ADD COLUMN exchange TEXT "
+                "NOT NULL DEFAULT 'Unavailable'"
             )
 
         watch_columns = {
@@ -473,9 +479,10 @@ def fetch_stock_history(brand: str, start_date: date, end_date: date,
         quote = fixture_quote(entry, brand)
         if not quote["observations"]:
             raise ValueError(f"No historical closing prices are available for {ticker}.")
-        # Add source information for fixture data
         quote["source_name"] = "fixture"
         quote["source_url"] = None
+        quote["retrieved_at"] = datetime.now(timezone.utc).isoformat()
+        quote.setdefault("exchange", entry.get("exchange") or "Unavailable")
         return quote
     
     period1 = int(datetime.combine(start_date, time.min, timezone.utc).timestamp())
@@ -508,6 +515,11 @@ def fetch_stock_history(brand: str, start_date: date, end_date: date,
         raise ValueError(
             f"Yahoo Finance returned an unknown exchange timezone for {ticker}."
         ) from error
+    currency = metadata.get("currency")
+    if not isinstance(currency, str) or not currency.strip():
+        raise ValueError(
+            f"Yahoo Finance did not provide a currency for {ticker}; refusing to compare incompatible prices."
+        )
 
     regular_period = (
         metadata.get("currentTradingPeriod") or {}
@@ -548,13 +560,15 @@ def fetch_stock_history(brand: str, start_date: date, end_date: date,
         "brand": brand,
         "ticker": ticker,
         "company": metadata.get("longName") or metadata.get("shortName") or brand,
-        "currency": metadata.get("currency") or "UNKNOWN",
+        "currency": currency,
+        "exchange": metadata.get("fullExchangeName") or metadata.get("exchange") or timezone_name,
         "price_hint": metadata.get("priceHint", 2),
         "price_basis": "unadjusted",
         "split_dates": extract_split_dates(results[0]),
         "observations": observations,
         "source_name": "yahoo finance",
         "source_url": chart_url,
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
     }
 
 
@@ -694,6 +708,49 @@ def observation_session_date(observation: dict) -> str:
     if "exchange_session_date" in observation:
         return observation["exchange_session_date"]
     return datetime.fromisoformat(observation["observed_at"]).date().isoformat()
+
+
+def quote_provenance(quote: dict) -> dict:
+    """Return normalized provenance fields for quotes and reports."""
+    observations = quote.get("observations") or []
+    latest = observations[-1] if observations else None
+    source_name = str(quote.get("source_name") or quote.get("source") or "Unavailable")
+    source_url = quote.get("source_url")
+    exchange = quote.get("exchange") or "Unavailable"
+    currency = quote.get("currency")
+    if not currency or str(currency).upper() == "UNKNOWN":
+        currency = "Unavailable"
+    retrieved_at = quote.get("retrieved_at") or "Unavailable"
+    basis = quote.get("price_basis") or "unadjusted"
+    latest_observed_at = latest.get("observed_at") if latest else "Unavailable"
+    latest_session = observation_session_date(latest) if latest else "Unavailable"
+    return {
+        "source_name": source_name,
+        "source_url": source_url,
+        "exchange": exchange,
+        "currency": currency,
+        "retrieved_at": retrieved_at,
+        "basis": basis,
+        "latest_observed_at": latest_observed_at,
+        "latest_session": latest_session,
+    }
+
+
+def data_freshness(quote: dict) -> str:
+    """Flag unavailable or stale quote observations without guessing freshness."""
+    observations = quote.get("observations") or []
+    if not observations:
+        return "Unavailable"
+    latest_session = observation_session_date(sorted(
+        observations, key=observation_session_date
+    )[-1])
+    try:
+        latest_date = date.fromisoformat(latest_session)
+    except (TypeError, ValueError):
+        return "Unavailable"
+    if latest_date < date.today() - timedelta(days=7):
+        return f"Stale (latest exchange session: {latest_session})"
+    return f"Fresh (latest exchange session: {latest_session})"
 
 
 def parse_news_date(value: object) -> datetime | None:
@@ -926,9 +983,9 @@ def store_snapshot(quote: dict, database_path: Path, source_name: str = "yahoo f
             """
             INSERT INTO snapshots (
                 company_id, captured_at, observed_at,
-                exchange_session_date, price, currency, price_basis,
+                exchange_session_date, price, currency, exchange, price_basis,
                 source_name, source_url
-            ) VALUES (?, ?, ?, ?, ?, ?, 'unadjusted', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'unadjusted', ?, ?)
             """,
             (
                 company_id,
@@ -937,6 +994,7 @@ def store_snapshot(quote: dict, database_path: Path, source_name: str = "yahoo f
                 session_date,
                 quote["price"],
                 quote["currency"],
+                quote.get("exchange") or "Unavailable",
                 source_name,
                 source_url,
             ),
@@ -1054,7 +1112,8 @@ def escape_markdown_text(value: str) -> str:
 
 def write_error_report(report_dir: Path, brand: str, reason: str,
                        ticker: str | None = None,
-                       baseline_unchanged: bool = False) -> Path:
+                       baseline_unchanged: bool = False,
+                       provenance: dict | None = None) -> Path:
     """Write a dated warning report for a brand whose fetch did not complete."""
     report_symbol = ticker or brand
     filename_symbol = re.sub(r"[^A-Za-z0-9.-]+", "_", report_symbol).strip("_.-")
@@ -1062,13 +1121,27 @@ def write_error_report(report_dir: Path, brand: str, reason: str,
     report_date = datetime.now(timezone.utc).strftime("%Y%m%d")
     report_path = report_dir / f"{filename_symbol}_{report_date}_error.md"
     report_dir.mkdir(parents=True, exist_ok=True)
+    provenance = provenance or {}
+    source_name = provenance.get("source_name") or "Unavailable"
+    source_url = provenance.get("source_url")
+    exchange = provenance.get("exchange") or "Unavailable"
+    currency = provenance.get("currency") or "Unavailable"
+    retrieved_at = provenance.get("retrieved_at") or "Unavailable"
+    basis = provenance.get("basis") or "Unavailable"
     lines = [
         f"# Stock check warning: {escape_markdown_text(brand)}",
         "",
         f"- Brand requested: {escape_markdown_text(brand)}",
+        f"- Resolved ticker: {escape_markdown_text(ticker or 'Unavailable')}",
+        f"- Exchange: {escape_markdown_text(str(exchange))}",
+        f"- Currency: {escape_markdown_text(str(currency))}",
+        f"- Price basis: {escape_markdown_text(str(basis))}",
+        f"- Source: {escape_markdown_text(str(source_name))}" + (
+            f" ({escape_markdown_text(str(source_url))})" if source_url else ""
+        ),
+        f"- Retrieval timestamp: {escape_markdown_text(str(retrieved_at))}",
+        "- Data freshness: Unavailable",
     ]
-    if ticker:
-        lines.append(f"- Resolved ticker: {escape_markdown_text(ticker)}")
     lines.extend([
         "- Status: This brand was not checked because the operation failed.",
         (
@@ -1084,13 +1157,21 @@ def write_error_report(report_dir: Path, brand: str, reason: str,
 
 def write_watch_check_report(report_dir: Path, ticker: str, company: str,
                              result: dict, threshold_percent: float,
-                             currency: str) -> Path:
+                             currency: str, provenance: dict | None = None) -> Path:
     """Write a concise watch-check report for a successfully checked symbol."""
     filename_symbol = re.sub(r"[^A-Za-z0-9.-]+", "_", ticker).strip("_.-")
     filename_symbol = filename_symbol.upper() or "UNKNOWN"
     report_date = datetime.now(timezone.utc).strftime("%Y%m%d")
     report_path = report_dir / f"{filename_symbol}_{report_date}_watch-check.md"
     report_dir.mkdir(parents=True, exist_ok=True)
+    provenance = provenance or {}
+    source_name = provenance.get("source_name") or "Unavailable"
+    source_url = provenance.get("source_url")
+    exchange = provenance.get("exchange") or "Unavailable"
+    observed_at = provenance.get("latest_observed_at") or "Unavailable"
+    retrieved_at = provenance.get("retrieved_at") or "Unavailable"
+    basis = provenance.get("basis") or "unadjusted"
+    freshness = provenance.get("freshness") or "Unavailable"
 
     lines = [
         f"# Watch check: {escape_markdown_text(company)} ({escape_markdown_text(ticker)})",
@@ -1098,6 +1179,15 @@ def write_watch_check_report(report_dir: Path, ticker: str, company: str,
         f"- Session: {result['new_session_date']}",
         f"- Latest close: {result['new_price']:,.2f} {currency}",
         f"- Threshold: {threshold_percent:.2f}%",
+        f"- Exchange: {escape_markdown_text(str(exchange))}",
+        f"- Currency: {escape_markdown_text(str(currency))}",
+        f"- Price basis: {escape_markdown_text(str(basis))}",
+        f"- Source: {escape_markdown_text(str(source_name))}" + (
+            f" ({escape_markdown_text(str(source_url))})" if source_url else ""
+        ),
+        f"- Quote/retrieval timestamp: {escape_markdown_text(str(retrieved_at))}",
+        f"- Latest observation timestamp: {escape_markdown_text(str(observed_at))}",
+        f"- Data freshness: {escape_markdown_text(str(freshness))}",
     ]
 
     if result["baseline_established"]:
@@ -1180,6 +1270,24 @@ def format_quote(quote: dict) -> str:
 def write_report(quote, report_dir, requested_start, requested_end,
                 moves=None, news_by_move=None, news_errors=None):
     """Write a split-aware Markdown stock performance report."""
+    observations = sorted(quote.get("observations") or [], key=observation_session_date)
+    if not observations:
+        raise ValueError("Cannot generate a stock report without observations.")
+    if not isinstance(quote.get("currency"), str) or not quote["currency"].strip():
+        raise ValueError("Cannot generate a stock report without a currency.")
+
+    quote_basis = quote.get("price_basis", "unadjusted")
+    incompatible_observation_bases = [
+        observation.get("price_basis", "unadjusted")
+        for observation in observations
+        if observation.get("price_basis", "unadjusted") != quote_basis
+    ]
+    if incompatible_observation_bases:
+        raise ValueError(
+            "Cannot combine observations with incompatible price bases "
+            f"{quote_basis!r} and {sorted(set(incompatible_observation_bases))!r}."
+        )
+
     precision = quote["price_hint"]
     if not isinstance(precision, int) or not 0 <= precision <= 8:
         precision = 2
@@ -1194,6 +1302,9 @@ def write_report(quote, report_dir, requested_start, requested_end,
     source_name = quote.get("source_name", "Yahoo Finance")
     source_url = quote.get("source_url")
     currency = quote["currency"]
+    exchange = quote.get("exchange") or "Unavailable"
+    retrieved_at = quote.get("retrieved_at") or "Unavailable"
+    freshness = data_freshness(quote)
     daily_volatility = calculate_daily_volatility(quote)
 
     lines = [
@@ -1201,9 +1312,13 @@ def write_report(quote, report_dir, requested_start, requested_end,
         "",
         f"- Requested period: {requested_start.isoformat()} to {requested_end.isoformat()}",
         f"- Available data: {observation_session_date(first)} to {observation_session_date(last)}",
+        f"- Ticker: {quote['ticker']}",
+        f"- Exchange: {exchange}",
         f"- Price basis: {basis}",
         "- Price basis note: unadjusted means Yahoo Finance raw closes; split-adjusted means historical closes are aligned for splits.",
         f"- Currency: {currency}",
+        f"- Quote/retrieval timestamp: {retrieved_at}",
+        f"- Data freshness: {freshness}",
     ]
     
     if source_url:
@@ -1285,11 +1400,24 @@ def write_report(quote, report_dir, requested_start, requested_end,
             )
         lines.append("")
 
-    lines.extend(["", "## Daily Closing Prices", "", f"| Date | Close ({currency}) |", "| --- | ---: |"])
+    lines.extend([
+        "",
+        "## Daily Closing Prices",
+        "",
+        f"| Date | Close ({currency}) | Observed at (UTC) | Source |",
+        "| --- | ---: | --- | --- |",
+    ])
     for observation in observations:
+        observed_at = observation.get("observed_at") or "Unavailable"
+        source_cell = (
+            f"[{source_name}]({source_url})"
+            if source_url
+            else source_name
+        )
         lines.append(
             f"| {observation_session_date(observation)} | "
-            f"{observation['price']:,.{precision}f} |"
+            f"{observation['price']:,.{precision}f} | "
+            f"{observed_at} | {source_cell} |"
         )
 
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -1455,6 +1583,8 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
     )
     new_price = latest["price"]
     new_session_date = observation_session_date(latest)
+    provenance = quote_provenance(quote)
+    provenance["freshness"] = data_freshness(quote)
     # baseline_price and baseline_session_date already retrieved at top of function
 
     if baseline_price is None or baseline_session_date is None:
@@ -1479,6 +1609,7 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
             "threshold_percent": threshold_percent,
             "latest_snapshot_id": latest_snapshot_stored,
             "currency": quote["currency"],
+            "provenance": provenance,
         }
 
     if baseline_session_date is not None and new_session_date == baseline_session_date:
@@ -1492,6 +1623,7 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
             "percent_change": None,
             "threshold_percent": threshold_percent,
             "currency": quote["currency"],
+            "provenance": provenance,
         }
 
     if baseline_session_date is not None and new_session_date < baseline_session_date:
@@ -1507,10 +1639,11 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
             "latest_snapshot_id": latest_snapshot_stored,
             "currency": quote["currency"],
             "reason": "older exchange session than current baseline",
+            "provenance": provenance,
         }
 
     pair = {
-        "price_basis": "unadjusted",
+        "price_basis": quote.get("price_basis", "unadjusted"),
         "split_dates": quote.get("split_dates", []),
     }
     baseline = {
@@ -1538,6 +1671,7 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
                 f"Cannot verify stock split history for interval {baseline_session_date}..{new_session_date}. "
                 f"Comparison skipped to avoid false alert due to potential undetected splits."
             ),
+            "provenance": provenance,
         }
 
     if not is_valid:
@@ -1564,6 +1698,7 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
             "latest_snapshot_id": latest_snapshot_stored,
             "currency": quote["currency"],
             "reason": "baseline reestablished after stock split",
+            "provenance": provenance,
         }
 
     net_change = new_price - baseline_price
@@ -1593,6 +1728,7 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
         "threshold_percent": threshold_percent,
         "latest_snapshot_id": latest_snapshot_stored,
         "currency": quote["currency"],
+        "provenance": provenance,
     }
 
 
@@ -1714,16 +1850,24 @@ def fixture_quote(entry: dict, brand: str) -> dict:
             "price_basis": "unadjusted",
         })
     ticker = str(entry.get("ticker") or brand).upper()
+    currency = entry.get("currency")
+    if not isinstance(currency, str) or not currency.strip():
+        raise ValueError(
+            f"Fixture did not provide a currency for {ticker}; refusing to compare incompatible prices."
+        )
     return {
         "brand": brand,
         "ticker": ticker,
         "company": entry.get("company") or entry.get("brand") or brand,
-        "currency": entry.get("currency") or "USD",
+        "currency": currency,
+        "exchange": entry.get("exchange") or "Unavailable",
         "price_hint": 2,
         "price_basis": "unadjusted",
         "split_dates": entry.get("split_dates", []) if isinstance(entry.get("split_dates", []), list) else [],
         "observations": normalized,
         "source": "Local fixture",
+        "source_name": "fixture",
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
     }
 
 def format_runtime_path(path: Path) -> str:
@@ -1910,6 +2054,7 @@ def main() -> int:
                 result,
                 args.threshold_percent,
                 result["currency"],
+                result.get("provenance"),
             )
             print(f"Report: {format_runtime_path(report_path)}")
         return 1 if had_errors else 0
