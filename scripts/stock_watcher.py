@@ -372,11 +372,13 @@ def parse_date(value: str) -> date:
     try:
         return date.fromisoformat(value)
     except ValueError as error:
-        raise argparse.ArgumentTypeError("use YYYY-MM-DD format") from error
+        raise ValueError("use YYYY-MM-DD format") from error
 
 
 def subtract_months(value: date, months: int) -> date:
     """Subtract calendar months, clamping to the last valid day of the month."""
+    if months <= 0:
+        raise ValueError("months must be positive")
     month_index = value.year * 12 + value.month - 1 - months
     year, month_offset = divmod(month_index, 12)
     month = month_offset + 1
@@ -386,6 +388,8 @@ def subtract_months(value: date, months: int) -> date:
 
 def get_date_range(months: int, end_date: date) -> tuple[date, date]:
     """Return the requested calendar-month interval ending on end_date."""
+    if months <= 0:
+        raise ValueError("months must be positive")
     if end_date > datetime.now(timezone.utc).date():
         raise ValueError("The end date cannot be in the future.")
     return subtract_months(end_date, months), end_date
