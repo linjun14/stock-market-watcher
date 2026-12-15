@@ -371,6 +371,72 @@ class SplitRebaselineTests(unittest.TestCase):
             self.assertTrue(result.get("coverage_error", False))
             self.assertIn("Cannot verify stock split history", result.get("reason", ""))
 
+    def test_split_outside_31_day_fetch_with_no_cached_record_rebaselines(self):
+        """An uncached split discovered across the full interval must not alert."""
+        with tempfile.TemporaryDirectory() as directory:
+            project_dir = Path(directory)
+            database_path = watcher.initialize_project(project_dir, fixture_mode=False)
+
+            baseline_date = (date.today() - timedelta(days=40)).isoformat()
+            split_date = (date.today() - timedelta(days=35)).isoformat()
+            captured_at = datetime.now(timezone.utc).isoformat()
+
+            with watcher.closing(watcher.sqlite3.connect(database_path)) as connection, connection:
+                connection.execute(
+                    "INSERT INTO companies (name, ticker, created_at) VALUES (?, ?, ?)",
+                    ("Apple Inc.", "AAPL", captured_at),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO watched_symbols (
+                        company_id, added_at, active, baseline_price, baseline_session_date
+                    )
+                    VALUES (
+                        (SELECT company_id FROM companies WHERE ticker = ?),
+                        ?, 1, ?, ?
+                    )
+                    """,
+                    ("AAPL", captured_at, 200.0, baseline_date),
+                )
+                cached_splits = connection.execute(
+                    "SELECT COUNT(*) FROM splits s JOIN companies c ON c.company_id = s.company_id "
+                    "WHERE c.ticker = ?",
+                    ("AAPL",),
+                ).fetchone()[0]
+            self.assertEqual(cached_splits, 0)
+
+            quote = self._create_quote_with_split(
+                session_date=date.today().isoformat(),
+                price=110.0,
+                split_dates=[split_date],
+            )
+            quote["corporate_actions_verified"] = True
+            quote["observations"].insert(
+                0,
+                {
+                    "exchange_session_date": baseline_date,
+                    "observed_at": f"{baseline_date}T20:00:00+00:00",
+                    "price": 200.0,
+                    "price_basis": "unadjusted",
+                },
+            )
+
+            with patch.object(watcher, "fetch_stock_history", return_value=quote):
+                result = watcher.check_watched_symbol(
+                    resolved={"ticker": "AAPL"},
+                    threshold_percent=2.0,
+                    database_path=database_path,
+                )
+
+            self.assertFalse(result["flag"])
+            self.assertEqual(result["reason"], "baseline reestablished after stock split")
+            with watcher.closing(watcher.sqlite3.connect(database_path)) as connection:
+                updated = connection.execute(
+                    "SELECT baseline_price, baseline_session_date FROM watched_symbols "
+                    "WHERE company_id = (SELECT company_id FROM companies WHERE ticker = 'AAPL')"
+                ).fetchone()
+            self.assertEqual(updated, (110.0, date.today().isoformat()))
+
     def test_split_before_baseline_with_partial_coverage_is_coverage_error(self):
         """A split before the baseline must not be mistaken for an in-window split."""
         with tempfile.TemporaryDirectory() as directory:

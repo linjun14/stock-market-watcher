@@ -487,6 +487,7 @@ def fetch_stock_history(brand: str, start_date: date, end_date: date,
         quote["source_url"] = None
         quote["retrieved_at"] = datetime.now(timezone.utc).isoformat()
         quote.setdefault("exchange", entry.get("exchange") or "Unavailable")
+        quote["corporate_actions_verified"] = True
         return quote
     
     period1 = int(datetime.combine(start_date, time.min, timezone.utc).timestamp())
@@ -573,6 +574,7 @@ def fetch_stock_history(brand: str, start_date: date, end_date: date,
         "source_name": "yahoo finance",
         "source_url": chart_url,
         "retrieved_at": datetime.now(timezone.utc).isoformat(),
+        "corporate_actions_verified": True,
     }
 
 
@@ -641,6 +643,11 @@ def comparison_is_valid_with_history(
     # Only splits strictly after the baseline and through the newest observation
     # invalidate a baseline comparison. Splits on or before the baseline are ignored.
     all_split_dates = list(set(split_dates_in_fetch + database_split_dates))
+    split_dates_in_interval = [
+        split_date
+        for split_date in all_split_dates
+        if start < date.fromisoformat(split_date) <= end
+    ]
     is_valid = not any(
         start < date.fromisoformat(split_date) <= end
         for split_date in all_split_dates
@@ -650,9 +657,15 @@ def comparison_is_valid_with_history(
     # split-free history across the post-baseline interval.
     coverage_verified = True
     observations = sorted(quote["observations"], key=observation_session_date)
+    split_in_interval = bool(split_dates_in_interval)
+    if (
+        interval_days > 31
+        and quote.get("corporate_actions_verified") is False
+        and not split_in_interval
+    ):
+        coverage_verified = False
     if interval_days > 31 and observations:
         fetch_start = date.fromisoformat(observation_session_date(observations[0]))
-        split_in_interval = not is_valid
         if fetch_start > start and not split_in_interval:
             coverage_verified = False
     
@@ -1180,6 +1193,7 @@ def write_watch_check_report(report_dir: Path, ticker: str, company: str,
     lines = [
         f"# Watch check: {escape_markdown_text(company)} ({escape_markdown_text(ticker)})",
         "",
+        f"- Ticker: {escape_markdown_text(str(ticker))}",
         f"- Session: {result['new_session_date']}",
         f"- Latest close: {result['new_price']:,.2f} {currency}",
         f"- Threshold: {threshold_percent:.2f}%",
@@ -1189,6 +1203,8 @@ def write_watch_check_report(report_dir: Path, ticker: str, company: str,
         f"- Source: {escape_markdown_text(str(source_name))}" + (
             f" ({escape_markdown_text(str(source_url))})" if source_url else ""
         ),
+        f"- Source name: {escape_markdown_text(str(source_name))}",
+        f"- Source URL: {escape_markdown_text(str(source_url))}" if source_url else "- Source URL: Unavailable",
         f"- Quote/retrieval timestamp: {escape_markdown_text(str(retrieved_at))}",
         f"- Latest observation timestamp: {escape_markdown_text(str(observed_at))}",
         f"- Data freshness: {escape_markdown_text(str(freshness))}",

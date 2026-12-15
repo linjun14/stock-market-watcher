@@ -93,8 +93,12 @@ class MarkdownReportTests(unittest.TestCase):
         self.assertIn("Stale", performance)
 
         self.assertIn("Exchange: NasdaqGS", watch)
+        self.assertIn("Ticker: AAPL", watch)
         self.assertIn("Currency: USD", watch)
         self.assertIn("Price basis: unadjusted", watch)
+        self.assertIn("Source name: yahoo finance", watch)
+        self.assertIn("Source URL: https://query1.finance.yahoo.com/v8/finance/chart/AAPL", watch)
+        self.assertIn("Quote/retrieval timestamp: 2024-01-03T20:30:00+00:00", watch)
         self.assertIn("Latest observation timestamp: 2024-01-03T21:00:00+00:00", watch)
         self.assertIn("Stale", watch)
         self.assertIn("Alert: no", watch)
