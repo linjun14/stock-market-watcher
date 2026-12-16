@@ -1277,10 +1277,15 @@ def format_quote(quote: dict) -> str:
             f"(price basis: {basis}; currency: {currency}; source: {source})"
         )
     net_change = last["price"] - first["price"]
-    percent_change = net_change / first["price"] * 100 if first["price"] else 0
+    percent_change = net_change / first["price"] * 100 if first["price"] else None
+    percent_text = (
+        f"{percent_change:+.2f}%"
+        if percent_change is not None
+        else "percentage change N/A (starting close is zero)"
+    )
     return (
         f"{quote['company']} ({quote['ticker']}): net change "
-        f"{net_change:+,.{precision}f} {currency} ({percent_change:+.2f}%) "
+        f"{net_change:+,.{precision}f} {currency} ({percent_text}) "
         f"from {start_text} to {end_text}; {len(observations)} daily closing prices"
         f"{volatility_text} "
         f"(price basis: {basis}; source: {source})"
@@ -1356,7 +1361,11 @@ def write_report(quote, report_dir, requested_start, requested_end,
     if comparable:
         lines.extend([
             f"- Net change: {net_change:+,.{precision}f} {currency}",
-            f"- Percentage change: {percent_change:+.2f}%",
+            (
+                f"- Percentage change: {percent_change:+.2f}%"
+                if percent_change is not None
+                else "- Percentage change: N/A (starting close is zero)"
+            ),
             (
                 f"- Daily volatility: {daily_volatility:.2f}%"
                 if daily_volatility is not None
@@ -1441,7 +1450,9 @@ def write_report(quote, report_dir, requested_start, requested_end,
         )
 
     report_dir.mkdir(parents=True, exist_ok=True)
-    report_path = report_dir / f"{quote['ticker']}_{datetime.now(timezone.utc).strftime('%Y%m%d')}.md"
+    filename_symbol = re.sub(r"[^A-Za-z0-9.-]+", "_", str(quote["ticker"])).strip("_.-")
+    filename_symbol = filename_symbol.upper() or "UNKNOWN"
+    report_path = report_dir / f"{filename_symbol}_{datetime.now(timezone.utc).strftime('%Y%m%d')}.md"
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return report_path
 
@@ -1722,8 +1733,16 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
         }
 
     net_change = new_price - baseline_price
-    percent_change = net_change / baseline_price * 100 if baseline_price else 0.0
-    triggered = percent_change > threshold_percent or percent_change < -threshold_percent
+    percent_change = net_change / baseline_price * 100 if baseline_price else None
+    comparison_reason = (
+        "percentage change is undefined because the baseline close is zero"
+        if percent_change is None
+        else None
+    )
+    triggered = (
+        percent_change is not None
+        and (percent_change > threshold_percent or percent_change < -threshold_percent)
+    )
 
     if new_session_date != baseline_session_date:
         with closing(sqlite3.connect(database_path)) as connection, connection:
@@ -1745,6 +1764,7 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
         "new_session_date": new_session_date,
         "net_change": net_change,
         "percent_change": percent_change,
+        "reason": comparison_reason,
         "threshold_percent": threshold_percent,
         "latest_snapshot_id": latest_snapshot_stored,
         "currency": quote["currency"],

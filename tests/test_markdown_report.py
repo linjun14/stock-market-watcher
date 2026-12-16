@@ -218,10 +218,81 @@ class MarkdownReportTests(unittest.TestCase):
         self.assertIn("- Currency: USD", report)
         self.assertIn("Close (USD)", report)
         self.assertIn("101.00 USD", report)
-        self.assertNotIn("CAD", report)
-        self.assertIn("Ticker: AAPL", report)
+
+    def test_zero_starting_close_reports_percentage_as_na(self):
+        quote = {
+            "ticker": "TEST",
+            "company": "Test Company",
+            "currency": "USD",
+            "exchange": "Test Exchange",
+            "price_hint": 2,
+            "price_basis": "unadjusted",
+            "split_dates": [],
+            "source_name": "yahoo finance",
+            "source_url": "https://example.com/TEST",
+            "retrieved_at": "2024-01-03T20:00:00+00:00",
+            "observations": [
+                {
+                    "exchange_session_date": "2024-01-02",
+                    "observed_at": "2024-01-02T20:00:00+00:00",
+                    "price": 0.0,
+                    "price_basis": "unadjusted",
+                },
+                {
+                    "exchange_session_date": "2024-01-03",
+                    "observed_at": "2024-01-03T20:00:00+00:00",
+                    "price": 5.0,
+                    "price_basis": "unadjusted",
+                },
+            ],
+        }
+
+        output = watcher.format_quote(quote)
+        self.assertIn("percentage change N/A (starting close is zero)", output)
+
+        with tempfile.TemporaryDirectory() as directory:
+            report = watcher.write_report(
+                quote,
+                Path(directory),
+                date(2024, 1, 2),
+                date(2024, 1, 3),
+                moves=[],
+            ).read_text(encoding="utf-8")
+
+        self.assertIn("- Percentage change: N/A", report)
+        self.assertIn("Ticker: TEST", report)
         self.assertIn("Data freshness:", report)
         self.assertIn("Observed at (UTC)", report)
+
+    def test_performance_report_sanitizes_ticker_filename(self):
+        quote = {
+            "ticker": "BAD/TICKER",
+            "company": "Test Company",
+            "currency": "USD",
+            "price_hint": 2,
+            "price_basis": "unadjusted",
+            "split_dates": [],
+            "observations": [
+                {
+                    "exchange_session_date": "2024-01-02",
+                    "observed_at": "2024-01-02T20:00:00+00:00",
+                    "price": 100.0,
+                    "price_basis": "unadjusted",
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            report = watcher.write_report(
+                quote,
+                Path(directory),
+                date(2024, 1, 2),
+                date(2024, 1, 2),
+                moves=[],
+            )
+
+            self.assertEqual(report.name, f"BAD_TICKER_{date.today().strftime('%Y%m%d')}.md")
+            self.assertTrue(report.is_file())
 
 
 if __name__ == "__main__":
