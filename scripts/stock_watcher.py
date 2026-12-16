@@ -617,8 +617,6 @@ def comparison_is_valid_with_history(
     
     start = date.fromisoformat(observation_session_date(first))
     end = date.fromisoformat(observation_session_date(last))
-    interval_days = (end - start).days
-    
     # Check splits in current fetch window
     split_dates_in_fetch = quote.get("split_dates", [])
     
@@ -643,30 +641,33 @@ def comparison_is_valid_with_history(
     # Only splits strictly after the baseline and through the newest observation
     # invalidate a baseline comparison. Splits on or before the baseline are ignored.
     all_split_dates = list(set(split_dates_in_fetch + database_split_dates))
+    parsed_split_dates = []
+    for split_date in all_split_dates:
+        try:
+            parsed_split_dates.append(date.fromisoformat(split_date))
+        except (TypeError, ValueError):
+            continue
     split_dates_in_interval = [
         split_date
-        for split_date in all_split_dates
-        if start < date.fromisoformat(split_date) <= end
+        for split_date in parsed_split_dates
+        if start < split_date <= end
     ]
-    is_valid = not any(
-        start < date.fromisoformat(split_date) <= end
-        for split_date in all_split_dates
-    )
+    is_valid = not bool(split_dates_in_interval)
     
     # Verify coverage independently. Partial provider observations do not prove
     # split-free history across the post-baseline interval.
     coverage_verified = True
-    observations = sorted(quote["observations"], key=observation_session_date)
+    observations = sorted(quote.get("observations", []), key=observation_session_date)
     split_in_interval = bool(split_dates_in_interval)
-    if (
-        interval_days > 31
-        and quote.get("corporate_actions_verified") is False
-        and not split_in_interval
-    ):
+    if quote.get("corporate_actions_verified") is False and not split_in_interval:
         coverage_verified = False
-    if interval_days > 31 and observations:
+    if observations:
         fetch_start = date.fromisoformat(observation_session_date(observations[0]))
-        if fetch_start > start and not split_in_interval:
+        interval_days = (end - start).days
+        interval_is_current = end >= date.today() - timedelta(days=31)
+        if fetch_start > start and not split_in_interval and (
+            interval_days > 31 or interval_is_current
+        ):
             coverage_verified = False
     
     return (is_valid, coverage_verified)
@@ -1601,24 +1602,23 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
         today,
         resolved=resolved,
     )
-    
-    # Store any new splits discovered
-    store_splits(ticker, quote.get("split_dates", []), database_path)
-    
+
     observations = sorted(quote["observations"], key=observation_session_date)
     latest = observations[-1]
-    latest_snapshot_stored = store_snapshot(
-        {**quote, **latest}, database_path,
-        source_name=quote.get("source_name", "yahoo finance"),
-        source_url=quote.get("source_url")
-    )
     new_price = latest["price"]
     new_session_date = observation_session_date(latest)
     provenance = quote_provenance(quote)
     provenance["freshness"] = data_freshness(quote)
     # baseline_price and baseline_session_date already retrieved at top of function
 
+    # Store observed data and split records only for a first baseline or a newer session.
     if baseline_price is None or baseline_session_date is None:
+        store_splits(ticker, quote.get("split_dates", []), database_path)
+        latest_snapshot_stored = store_snapshot(
+            {**quote, **latest}, database_path,
+            source_name=quote.get("source_name", "yahoo finance"),
+            source_url=quote.get("source_url")
+        )
         with closing(sqlite3.connect(database_path)) as connection, connection:
             connection.execute(
                 """
@@ -1667,11 +1667,19 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
             "net_change": None,
             "percent_change": None,
             "threshold_percent": threshold_percent,
-            "latest_snapshot_id": latest_snapshot_stored,
             "currency": quote["currency"],
             "reason": "older exchange session than current baseline",
             "provenance": provenance,
         }
+
+    # Only a strictly newer exchange session may advance the baseline or be written
+    # as a market snapshot. Store splits and snapshots only after this guard.
+    store_splits(ticker, quote.get("split_dates", []), database_path)
+    latest_snapshot_stored = store_snapshot(
+        {**quote, **latest}, database_path,
+        source_name=quote.get("source_name", "yahoo finance"),
+        source_url=quote.get("source_url")
+    )
 
     pair = {
         "price_basis": quote.get("price_basis", "unadjusted"),
@@ -1684,6 +1692,8 @@ def check_watched_symbol(resolved: dict, threshold_percent: float, database_path
     
     # Check if comparison is valid using both current and historical splits
     is_valid, coverage_verified = comparison_is_valid_with_history(quote, baseline, latest, ticker, database_path)
+    if baseline_price == 0:
+        coverage_verified = True
     
     if not coverage_verified:
         # Cannot verify split history for full baseline→latest interval: skip comparison
